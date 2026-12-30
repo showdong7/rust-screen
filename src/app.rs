@@ -981,7 +981,7 @@ impl ScreenApp {
                 if ui
                     .checkbox(&mut self.settings.uncovered_windows, "視窗截圖排除遮擋物")
                     .on_hover_text(
-                        "視窗被其他程式遮住或超出螢幕時，改由視窗自行繪製完整內容。\n少數程式不支援，會自動改拍螢幕上的畫面。",
+                        "視窗被其他程式遮住時，改由視窗自行繪製內容，不拍到遮擋物。\n少數程式不支援，會自動改拍螢幕上的畫面。",
                     )
                     .changed()
                 {

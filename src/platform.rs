@@ -368,21 +368,21 @@ pub struct WindowCapture {
     pub warning: Option<String>,
 }
 
-/// Captures one window as it appears on screen. With `uncovered`, a window that other
-/// programs cover, or that is partly off screen, is asked to draw itself instead, and
-/// copied from the screen as before when that fails.
+/// Captures the part of a window that is on screen. With `uncovered`, a window that other
+/// programs cover is asked to draw itself instead, and copied from the screen as before
+/// when that fails.
+///
+/// Parts beyond the screen edges are left out even then: some programs that draw with the
+/// GPU leave them blank, and nothing in the result would show that they are missing.
 pub fn capture_window(token: usize, uncovered: bool) -> Result<WindowCapture, String> {
     let visible = window_bounds(token)?;
     let mut warning = None;
-    if uncovered
-        && let Some(frame) = enumerate::frame_bounds(token)
-        && (frame != visible || enumerate::is_covered(token, frame))
-    {
-        match print_window(token, frame) {
+    if uncovered && enumerate::is_covered(token, visible) {
+        match print_window(token, visible) {
             Ok(image) => {
                 return Ok(WindowCapture {
                     image,
-                    area: frame,
+                    area: visible,
                     warning,
                 });
             }
@@ -400,8 +400,8 @@ pub fn capture_window(token: usize, uncovered: bool) -> Result<WindowCapture, St
 
 /// Asks the window to render itself with `PrintWindow(PW_RENDERFULLCONTENT)`, so the
 /// result does not include windows covering it and is not clipped by the monitors.
-/// `frame` is the visible frame (DWM extended bounds) to cut out of the full window
-/// rectangle, which also contains the invisible resize borders.
+/// `frame` is what to cut out of the full window rectangle, which also contains the
+/// invisible resize borders: the visible frame (DWM extended bounds) or a part of it.
 ///
 /// Fails instead of returning a wrong image when the window is not responding, is
 /// DPI-virtualized (it would render at its unscaled size), or renders all black
@@ -534,13 +534,15 @@ mod tests {
 
     #[test]
     fn covering_window_process() {
-        if std::env::var_os(COVERING_PROCESS).is_none() {
+        let Ok(position) = std::env::var(COVERING_PROCESS) else {
             return;
-        }
+        };
+        let (x, y) = position.split_once(',').unwrap();
+        let (x, y) = (x.parse().unwrap(), y.parse().unwrap());
         filled_window(
             DesktopRect {
-                x: 200,
-                y: 150,
+                x,
+                y,
                 width: 300,
                 height: 200,
             },
@@ -553,20 +555,28 @@ mod tests {
     #[test]
     #[ignore = "requires an unlocked Windows desktop"]
     fn a_covered_window_is_captured_without_the_window_in_front() {
+        enable_dpi_awareness();
+        check_covered_window_at(100);
+        // Across the left edge of the desktop: only the part on screen.
+        check_covered_window_at(desktop_bounds().unwrap().x - 60);
+    }
+
+    fn check_covered_window_at(x: i32) {
         use std::{
             io::{BufRead, BufReader},
             process::{Command, Stdio},
             time::Duration,
         };
         let area = DesktopRect {
-            x: 100,
+            x,
             y: 100,
             width: 300,
             height: 200,
         };
+        let visible = area.intersection(desktop_bounds().unwrap()).unwrap();
         let window = filled_window(area, WHITE) as usize;
         std::thread::sleep(Duration::from_millis(300));
-        assert!(!enumerate::is_covered(window, area));
+        assert!(!enumerate::is_covered(window, visible));
 
         let mut covering = Command::new(std::env::current_exe().unwrap())
             .args([
@@ -574,7 +584,7 @@ mod tests {
                 "platform::tests::covering_window_process",
                 "--nocapture",
             ])
-            .env(COVERING_PROCESS, "1")
+            .env(COVERING_PROCESS, format!("{},150", x + 100))
             .stdout(Stdio::piped())
             .spawn()
             .unwrap();
@@ -582,17 +592,19 @@ mod tests {
             .lines()
             .any(|line| line.unwrap().contains("covering"));
         std::thread::sleep(Duration::from_millis(300));
-        let covered = enumerate::is_covered(window, area);
+        let covered = enumerate::is_covered(window, visible);
         let on_screen = capture_window(window, false);
         let alone = capture_window(window, true);
         let _ = covering.kill();
         let _ = covering.wait();
 
         assert!(ready && covered);
-        // 220,170 on the desktop, where the dark window is in front.
-        assert!(on_screen.unwrap().image.get_pixel(120, 70).0[0] < 128);
+        // Where the dark window is in front.
+        let inside = (x + 120 - visible.x) as u32;
+        assert!(on_screen.unwrap().image.get_pixel(inside, 70).0[0] < 128);
         let alone = alone.unwrap();
-        assert_eq!((alone.area, alone.warning), (area, None));
+        assert_eq!((alone.area, alone.warning), (visible, None));
+        assert_eq!(alone.image.dimensions(), (visible.width, visible.height));
         assert!(alone.image.pixels().all(|pixel| pixel.0 == [255; 4]));
     }
 

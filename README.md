@@ -6,7 +6,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-main-dark.png">
-  <img src="docs/screenshot-main-light.png" alt="Rust Screen 主視窗：左側為儲存選項與「04 輸出尺寸與格式」（按比例縮小 50%、JPEG，顯示 1120 × 700 → 560 × 350 px），右側為截圖預覽與標註工具列，預覽中的 API 金鑰與密碼已用馬賽克和模糊遮蔽" width="800">
+  <img src="docs/screenshot-main-light.png" alt="Rust Screen 主視窗：左側為四種截圖模式（包含捲動長截圖）與全域快捷鍵，右側為截圖預覽與標註工具列，預覽中加上步驟編號、螢光筆、紅框與箭頭，API 金鑰與密碼已用馬賽克和模糊遮蔽" width="800">
 </picture>
 
 ## 功能
@@ -29,7 +29,7 @@
 
 <picture>
   <source media="(prefers-color-scheme: dark)" srcset="docs/screenshot-annotate-dark.png">
-  <img src="docs/screenshot-annotate-light.png" alt="截圖預覽與標註工具列：API 金鑰以馬賽克、密碼以模糊遮蔽，並加上紅框、箭頭與文字說明" width="640">
+  <img src="docs/screenshot-annotate-light.png" alt="截圖預覽與標註工具列：API 金鑰以馬賽克、密碼以模糊遮蔽，並加上步驟編號、螢光筆、手繪圈選、紅框、箭頭與文字說明" width="640">
 </picture>
 
 ## 編譯與執行
@@ -114,13 +114,13 @@ Claude Desktop（`claude_desktop_config.json`）：
 - 僅支援 Windows 10 / 11。
 - 介面預設以 OpenGL 2.0 繪製；沒有 OpenGL 2.0 的電腦（例如伺服器顯示晶片、虛擬顯示卡或部分遠端桌面）會自動改用 wgpu（Direct3D 12，必要時由 Windows WARP 以 CPU 繪製）。
 - 不包含滑鼠游標；受 DRM 保護的影片、系統安全桌面等內容可能無法擷取。
-- 視窗截圖會排除遮擋在上方的其他視窗；部分 GPU 加速、受保護或使用 DPI 虛擬化的程式不支援，會改拍螢幕上可見的畫面。
+- 視窗截圖會排除遮擋在上方的其他視窗；部分 GPU 加速、受保護或使用 DPI 虛擬化的程式不支援，會改拍螢幕上可見的畫面。視窗超出螢幕的部分一律裁掉。
 - 捲動長截圖需要內容會隨滑鼠滾輪移動；畫面持續變化或以系統管理員身分執行的程式可能無法接合，此時保留已擷取的部分。
 - 文字辨識可能有錯字，使用前請核對；可用的語言取決於 Windows 已安裝的語言套件。
 
 ## 版本紀錄
 
-### 未發佈
+### 0.12.0-beta（2026-12-30）
 
 - 新增**捲動長截圖**：自動往下捲動並接成一張長圖。
 - 新增**擷取文字**：以 Windows 內建的 OCR 在本機辨識圖片中的文字。
