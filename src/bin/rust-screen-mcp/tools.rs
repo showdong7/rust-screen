@@ -1,7 +1,7 @@
 //! MCP tool definitions and their execution on top of the Rust Screen capture core.
 use std::{
     panic::{AssertUnwindSafe, catch_unwind},
-    path::PathBuf,
+    path::{Component, Path, PathBuf},
     sync::atomic::{AtomicBool, Ordering},
     thread,
     time::{Duration, Instant},
@@ -19,10 +19,10 @@ use image::{
 use rust_screen::{
     config, enumerate, export,
     geometry::{self, DesktopRect},
-    platform, selector,
+    indicator, platform,
+    selector::{self, SelectOptions},
 };
 
-use crate::indicator;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 
@@ -35,6 +35,8 @@ const BRING_TO_FRONT_SETTLE_MS: u64 = 400;
 /// Without an explicit format, larger PNGs are returned as JPEG. Base64 makes this
 /// about 4.7 MB, under the common 5 MB per-image upload limit of model APIs.
 const AUTO_PNG_LIMIT_BYTES: usize = 3584 * 1024;
+/// An unanswered selection closes by itself, for clients that never cancel.
+const SELECT_TIMEOUT: Duration = Duration::from_secs(5 * 60);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Tool {
@@ -158,10 +160,10 @@ impl Tool {
             Self::SelectRegion => (
                 "Ask user to select region",
                 "Ask the user to choose what to capture: the desktop freezes and dims, the user \
-                 drags a rectangle with the mouse and releases to confirm, or presses Esc / \
-                 right-clicks to cancel. Blocks until they finish. Tell the user before calling \
-                 this so they know to drag. With width and height, the user only positions a \
-                 rectangle of that fixed size.",
+                 drags a rectangle with the mouse, or clicks a highlighted window, or presses Esc / \
+                 right-clicks to cancel. Blocks until they finish, for up to 5 minutes. Tell the \
+                 user before calling this so they know to drag. With width and height, the user \
+                 only positions a rectangle of that fixed size.",
                 properties([
                     (
                         "width",
@@ -237,7 +239,8 @@ fn output_properties() -> Map<String, Value> {
         ),
         (
             "save_dir",
-            json!({ "type": "string", "description": "Folder for save; created if missing." }),
+            json!({ "type": "string",
+                    "description": "Subfolder of Rust Screen's configured output folder to save in, relative or absolute; created if missing. Folders outside the output folder are refused." }),
         ),
         (
             "copy_to_clipboard",
@@ -262,9 +265,10 @@ pub fn find(name: &str) -> Option<Tool> {
 
 /// Runs a tool and returns an MCP `CallToolResult`. Bad arguments and capture
 /// failures are reported as tool errors (`isError`) so the model can correct itself.
-pub fn call(tool: Tool, arguments: Value) -> Value {
+/// `cancelled` may become true at any time; the caller then discards the result.
+pub fn call(tool: Tool, arguments: Value, cancelled: &AtomicBool) -> Value {
     let started = Instant::now();
-    let result = catch_unwind(AssertUnwindSafe(|| run(tool, arguments)))
+    let result = catch_unwind(AssertUnwindSafe(|| run(tool, arguments, cancelled)))
         .unwrap_or_else(|_| Err("Internal error: the capture panicked".into()));
     let elapsed = started.elapsed().as_millis();
     match result {
@@ -363,7 +367,8 @@ impl Default for Output {
 }
 
 impl Output {
-    fn validate(&self) -> Result<(), String> {
+    /// Returns the folder to save in, or `None` when `save` is off.
+    fn validate(&self) -> Result<Option<PathBuf>, String> {
         if self.max_dimension > 16384 {
             return Err("max_dimension must be between 0 and 16384".into());
         }
@@ -380,7 +385,11 @@ impl Output {
                     .into(),
             );
         }
-        Ok(())
+        if !self.save {
+            return Ok(None);
+        }
+        let root = config::load().unwrap_or_default().output_dir;
+        resolve_save_dir(&root, self.save_dir.as_deref()).map(Some)
     }
 
     fn wait(&self) {
@@ -388,6 +397,48 @@ impl Output {
             thread::sleep(Duration::from_millis(self.delay_ms));
         }
     }
+}
+
+/// Confines `save_dir` to `root`, the output folder the user configured. The path comes
+/// from a model that may be following text it read somewhere, so without this a
+/// screenshot could be written anywhere, including to another computer's share.
+fn resolve_save_dir(root: &Path, requested: Option<&Path>) -> Result<PathBuf, String> {
+    let Some(requested) = requested else {
+        return Ok(root.to_owned());
+    };
+    let refused = || {
+        format!(
+            "save_dir must be inside Rust Screen's output folder ({}). Omit it, or give a \
+             subfolder name. Only the user can change the output folder, in Rust Screen.",
+            root.display()
+        )
+    };
+    let target = root.join(requested);
+    // Compare the text first: merely looking up a \\server\share path already connects
+    // to that server and offers it the user's Windows credentials.
+    let mut components = target.components();
+    let inside = root.components().all(|expected| {
+        components.next().is_some_and(|component| {
+            component
+                .as_os_str()
+                .eq_ignore_ascii_case(expected.as_os_str())
+        })
+    });
+    if !inside || !components.all(|component| matches!(component, Component::Normal(_))) {
+        return Err(refused());
+    }
+    // Then follow any junction or symbolic link among the folders that already exist.
+    if root.exists() {
+        let real = |path: &Path| {
+            path.canonicalize()
+                .map_err(|error| format!("Could not check save_dir: {error}"))
+        };
+        let existing = target.ancestors().find(|path| path.exists());
+        if !real(existing.unwrap_or(root))?.starts_with(real(root)?) {
+            return Err(refused());
+        }
+    }
+    Ok(target)
 }
 
 #[derive(Deserialize)]
@@ -436,7 +487,7 @@ fn rect_json(rect: DesktopRect) -> Value {
     json!({ "x": rect.x, "y": rect.y, "width": rect.width, "height": rect.height })
 }
 
-fn run(tool: Tool, arguments: Value) -> Result<Vec<Value>, String> {
+fn run(tool: Tool, arguments: Value, cancelled: &AtomicBool) -> Result<Vec<Value>, String> {
     match tool {
         Tool::ListMonitors => {
             parse::<Map<String, Value>>(tool, arguments)?;
@@ -446,7 +497,7 @@ fn run(tool: Tool, arguments: Value) -> Result<Vec<Value>, String> {
         Tool::CaptureScreen => capture_screen(parse(tool, arguments)?),
         Tool::CaptureWindow => capture_window(parse(tool, arguments)?),
         Tool::CaptureRegion => capture_region(parse(tool, arguments)?),
-        Tool::SelectRegion => select_region(parse(tool, arguments)?),
+        Tool::SelectRegion => select_region(parse(tool, arguments)?, cancelled),
     }
 }
 
@@ -513,7 +564,7 @@ fn list_windows(arguments: ListWindows) -> Result<Vec<Value>, String> {
 }
 
 fn capture_screen(arguments: CaptureScreen) -> Result<Vec<Value>, String> {
-    arguments.output.validate()?;
+    let save_to = arguments.output.validate()?;
     let (bounds, mut details) = match arguments.monitor {
         None => (
             platform::desktop_bounds()?,
@@ -536,11 +587,12 @@ fn capture_screen(arguments: CaptureScreen) -> Result<Vec<Value>, String> {
     };
     arguments.output.wait();
     let image = platform::capture(bounds)?;
-    indicator::flash(bounds);
+    flash(bounds);
     finish(
         image,
         bounds,
         &arguments.output,
+        save_to.as_deref(),
         details.as_object_mut().unwrap(),
     )
 }
@@ -554,7 +606,7 @@ fn capture_from_screen(frame: DesktopRect) -> Result<(RgbaImage, DesktopRect), S
 }
 
 fn capture_window(arguments: CaptureWindow) -> Result<Vec<Value>, String> {
-    arguments.output.validate()?;
+    let save_to = arguments.output.validate()?;
     let mut details = Map::new();
     details.insert("source".into(), "window".into());
     let handle = if let Some(handle) = arguments.handle {
@@ -632,7 +684,7 @@ fn capture_window(arguments: CaptureWindow) -> Result<Vec<Value>, String> {
         let (image, bounds) = capture_from_screen(frame)?;
         (image, bounds, "screen")
     };
-    indicator::flash(bounds);
+    flash(bounds);
     details.insert("method".into(), method.into());
     let info = enumerate::window_info(handle);
     details.insert(
@@ -656,11 +708,17 @@ fn capture_window(arguments: CaptureWindow) -> Result<Vec<Value>, String> {
                 .into(),
         );
     }
-    finish(image, bounds, &arguments.output, &mut details)
+    finish(
+        image,
+        bounds,
+        &arguments.output,
+        save_to.as_deref(),
+        &mut details,
+    )
 }
 
 fn capture_region(arguments: CaptureRegion) -> Result<Vec<Value>, String> {
-    arguments.output.validate()?;
+    let save_to = arguments.output.validate()?;
     if arguments.width == 0 || arguments.height == 0 {
         return Err("width and height must be at least 1".into());
     }
@@ -682,14 +740,20 @@ fn capture_region(arguments: CaptureRegion) -> Result<Vec<Value>, String> {
     })?;
     arguments.output.wait();
     let image = platform::capture(bounds)?;
-    indicator::flash(bounds);
+    flash(bounds);
     let mut details = Map::new();
     details.insert("source".into(), "region".into());
     if bounds != requested {
         details.insert("requested_rect".into(), rect_json(requested));
         details.insert("clipped_to_desktop".into(), true.into());
     }
-    finish(image, bounds, &arguments.output, &mut details)
+    finish(
+        image,
+        bounds,
+        &arguments.output,
+        save_to.as_deref(),
+        &mut details,
+    )
 }
 
 /// Only one selection overlay can be on screen at a time.
@@ -702,8 +766,8 @@ impl Drop for SelectingGuard {
     }
 }
 
-fn select_region(arguments: SelectRegion) -> Result<Vec<Value>, String> {
-    arguments.output.validate()?;
+fn select_region(arguments: SelectRegion, cancelled: &AtomicBool) -> Result<Vec<Value>, String> {
+    let save_to = arguments.output.validate()?;
     let fixed = match (arguments.width, arguments.height) {
         (None, None) => None,
         (Some(width), Some(height))
@@ -721,10 +785,35 @@ fn select_region(arguments: SelectRegion) -> Result<Vec<Value>, String> {
     }
     let _guard = SelectingGuard;
     arguments.output.wait();
+    let cancelled = || cancelled.load(Ordering::Acquire);
+    let abandoned = || Err("The client cancelled the request".to_owned());
+    if cancelled() {
+        return abandoned();
+    }
     let desktop = platform::desktop_bounds()?;
-    let Some((bounds, image)) =
-        selector::select_area(platform::capture_bitmap(desktop)?, desktop, fixed)?
-    else {
+    let opened = Instant::now();
+    let expired = || opened.elapsed() >= SELECT_TIMEOUT;
+    let windows = enumerate::selectable_windows();
+    let selection = selector::select(
+        platform::capture_bitmap(desktop)?,
+        desktop,
+        SelectOptions {
+            fixed,
+            windows,
+            stop: Some(&|| cancelled() || expired()),
+        },
+    )?;
+    if cancelled() {
+        // Checked even after a selection: nothing may be saved or copied any more.
+        return abandoned();
+    }
+    let Some(selection) = selection else {
+        if expired() {
+            return Ok(vec![text(
+                "The user did not select anything within 5 minutes, so the selection was \
+                 closed and nothing was captured.",
+            )]);
+        }
         return Ok(vec![text(
             "The user cancelled the selection (Esc, right-click or switching away), so \
              nothing was captured.",
@@ -732,19 +821,23 @@ fn select_region(arguments: SelectRegion) -> Result<Vec<Value>, String> {
     };
     let mut details = Map::new();
     details.insert("source".into(), "user_selection".into());
-    finish(image, bounds, &arguments.output, &mut details)
-}
-
-fn default_save_dir() -> PathBuf {
-    config::load().unwrap_or_default().output_dir
+    finish(
+        selection.image,
+        selection.area,
+        &arguments.output,
+        save_to.as_deref(),
+        &mut details,
+    )
 }
 
 /// Saves/copies the full-resolution capture as requested, then returns the
 /// (downscaled) image and a JSON text block describing how it maps to the desktop.
+/// `save_to` is the folder from `Output::validate`.
 fn finish(
     image: RgbaImage,
     bounds: DesktopRect,
     output: &Output,
+    save_to: Option<&Path>,
     details: &mut Map<String, Value>,
 ) -> Result<Vec<Value>, String> {
     details.insert("desktop_rect".into(), rect_json(bounds));
@@ -752,9 +845,8 @@ fn finish(
         "captured_size".into(),
         json!([image.width(), image.height()]),
     );
-    if output.save {
-        let directory = output.save_dir.clone().unwrap_or_else(default_save_dir);
-        let (path, warning) = export::save(&image, &directory, output.copy_to_clipboard)?;
+    if let Some(directory) = save_to {
+        let (path, warning) = export::save(&image, directory, output.copy_to_clipboard)?;
         details.insert("saved_path".into(), path.display().to_string().into());
         if output.copy_to_clipboard {
             details.insert(
@@ -868,9 +960,103 @@ fn encode(
     ))
 }
 
+/// Briefly frames whatever a client just captured, so the user notices screenshots even
+/// after "always allow" in the client. `RUST_SCREEN_MCP_INDICATOR=0` turns it off.
+fn flash(bounds: DesktopRect) {
+    let setting = std::env::var("RUST_SCREEN_MCP_INDICATOR").unwrap_or_default();
+    let off = ["0", "off", "false", "no"];
+    if !off.contains(&setting.trim().to_ascii_lowercase().as_str()) {
+        indicator::flash(bounds);
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// Runs a tool that nobody cancels.
+    fn call(tool: Tool, arguments: Value) -> Value {
+        super::call(tool, arguments, &AtomicBool::new(false))
+    }
+
+    fn temp_folder(name: &str) -> PathBuf {
+        std::env::temp_dir().join(format!(
+            "rust-screen-mcp-{name}-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ))
+    }
+
+    #[test]
+    fn save_dir_is_confined_to_the_output_folder() {
+        let root = Path::new(r"C:\Users\me\Pictures\RustScreen");
+        let resolve = |requested: &str| resolve_save_dir(root, Some(Path::new(requested)));
+        assert_eq!(resolve_save_dir(root, None).unwrap(), root);
+        for inside in [
+            "bugs",
+            r"bugs\2026",
+            "bugs/2026",
+            r"C:\Users\me\Pictures\RustScreen",
+            r"c:\users\ME\Pictures\RustScreen\bugs",
+            "C:/Users/me/Pictures/RustScreen/bugs",
+        ] {
+            assert!(resolve(inside).is_ok(), "refused {inside}");
+        }
+        for outside in [
+            r"C:\Windows",
+            r"C:\Users\me\Pictures",
+            r"C:\Users\me\Pictures\RustScreen-other",
+            r"D:\Users\me\Pictures\RustScreen",
+            "..",
+            r"bugs\..\..\other",
+            r"C:\Users\me\Pictures\RustScreen\..\other",
+            r"\Windows",
+            "C:bugs",
+            r"\\attacker.invalid\share",
+            "//attacker.invalid/share",
+            r"\\?\UNC\attacker.invalid\share",
+            r"\\?\C:\Windows",
+            r"\\.\pipe\name",
+        ] {
+            let error = resolve(outside).expect_err(outside);
+            assert!(error.contains("save_dir must be inside"), "{error}");
+        }
+    }
+
+    #[test]
+    fn save_dir_cannot_leave_the_output_folder_through_a_junction() {
+        let base = temp_folder("junction-test");
+        let (root, elsewhere) = (base.join("root"), base.join("elsewhere"));
+        std::fs::create_dir_all(root.join("real")).unwrap();
+        std::fs::create_dir_all(&elsewhere).unwrap();
+        let link = root.join("link");
+        let made = std::process::Command::new("cmd")
+            .args(["/C", "mklink", "/J"])
+            .args([&link, &elsewhere])
+            .output()
+            .unwrap();
+        assert!(made.status.success(), "{made:?}");
+        for refused in ["link", r"link\new"] {
+            assert!(resolve_save_dir(&root, Some(Path::new(refused))).is_err());
+        }
+        for allowed in ["real", r"real\new", "new"] {
+            assert!(resolve_save_dir(&root, Some(Path::new(allowed))).is_ok());
+        }
+        std::fs::remove_dir(link).unwrap(); // the junction itself, not its target
+        std::fs::remove_dir_all(base).unwrap();
+    }
+
+    #[test]
+    fn a_cancelled_selection_never_opens_the_overlay() {
+        let result = super::call(Tool::SelectRegion, json!({}), &AtomicBool::new(true));
+        assert_eq!(result["isError"], true);
+        assert!(
+            result["content"][0]["text"]
+                .as_str()
+                .unwrap()
+                .contains("cancelled the request")
+        );
+    }
 
     #[test]
     fn every_tool_has_a_closed_object_schema() {
@@ -925,6 +1111,13 @@ mod tests {
             .contains("at least 1")
         );
         assert!(error(Tool::CaptureWindow, json!([1])).contains("JSON object"));
+        assert!(
+            error(
+                Tool::CaptureScreen,
+                json!({ "save": true, "save_dir": r"\\attacker.invalid\share" })
+            )
+            .contains("save_dir must be inside")
+        );
     }
 
     #[test]
@@ -978,11 +1171,7 @@ mod tests {
 
     #[test]
     fn finish_reports_mapping_and_saves_full_resolution() {
-        let directory = std::env::temp_dir().join(format!(
-            "rust-screen-mcp-test-{}-{}",
-            std::process::id(),
-            chrono::Utc::now().timestamp_nanos_opt().unwrap()
-        ));
+        let directory = temp_folder("test");
         let image = RgbaImage::from_pixel(400, 200, image::Rgba([10, 20, 30, 255]));
         let bounds = DesktopRect {
             x: -400,
@@ -993,11 +1182,10 @@ mod tests {
         let output = Output {
             max_dimension: 100,
             save: true,
-            save_dir: Some(directory.clone()),
             ..Output::default()
         };
         let mut details = Map::new();
-        let content = finish(image, bounds, &output, &mut details).unwrap();
+        let content = finish(image, bounds, &output, Some(&directory), &mut details).unwrap();
         assert_eq!(content[0]["type"], "image");
         assert_eq!(content[0]["mimeType"], "image/png");
         let png = base64::engine::general_purpose::STANDARD

@@ -26,7 +26,10 @@ use windows_sys::Win32::{
     },
 };
 
-use crate::geometry::{CropRect, DesktopRect};
+use crate::{
+    enumerate,
+    geometry::{CropRect, DesktopRect},
+};
 
 /// Upper bound for one 32-bit capture buffer.
 const MAX_BYTES: u64 = 512 * 1024 * 1024;
@@ -356,6 +359,45 @@ pub fn capture(bounds: DesktopRect) -> Result<RgbaImage, String> {
     Ok(bitmap.to_rgba(bitmap.full()))
 }
 
+/// A captured window.
+pub struct WindowCapture {
+    pub image: RgbaImage,
+    /// Where the image is on the desktop.
+    pub area: DesktopRect,
+    /// Why other windows may appear in the image although they should not.
+    pub warning: Option<String>,
+}
+
+/// Captures one window as it appears on screen. With `uncovered`, a window that other
+/// programs cover, or that is partly off screen, is asked to draw itself instead, and
+/// copied from the screen as before when that fails.
+pub fn capture_window(token: usize, uncovered: bool) -> Result<WindowCapture, String> {
+    let visible = window_bounds(token)?;
+    let mut warning = None;
+    if uncovered
+        && let Some(frame) = enumerate::frame_bounds(token)
+        && (frame != visible || enumerate::is_covered(token, frame))
+    {
+        match print_window(token, frame) {
+            Ok(image) => {
+                return Ok(WindowCapture {
+                    image,
+                    area: frame,
+                    warning,
+                });
+            }
+            Err(error) => {
+                warning = Some(format!("無法排除遮擋的視窗，已改拍螢幕上的畫面（{error}）"));
+            }
+        }
+    }
+    Ok(WindowCapture {
+        image: capture(visible)?,
+        area: visible,
+        warning,
+    })
+}
+
 /// Asks the window to render itself with `PrintWindow(PW_RENDERFULLCONTENT)`, so the
 /// result does not include windows covering it and is not clipped by the monitors.
 /// `frame` is the visible frame (DWM extended bounds) to cut out of the full window
@@ -457,6 +499,101 @@ mod tests {
         assert!(Bitmap::blank(128, 0).is_err());
         assert!(Bitmap::blank(32768, 32768).is_err());
         assert!(Bitmap::blank(u32::MAX, u32::MAX).is_err());
+    }
+
+    /// Style bits of the system STATIC class: a plain filled rectangle.
+    const DARK: u32 = 4;
+    const WHITE: u32 = 6;
+    const COVERING_PROCESS: &str = "RUST_SCREEN_TEST_COVERING_WINDOW";
+
+    /// A borderless, topmost, filled window owned by the calling thread.
+    fn filled_window(area: DesktopRect, style: u32) -> HWND {
+        use windows_sys::Win32::{Graphics::Gdi::UpdateWindow, UI::WindowsAndMessaging::*};
+        enable_dpi_awareness();
+        // SAFETY: STATIC is a system class; the strings outlive the call.
+        unsafe {
+            let window = CreateWindowExW(
+                WS_EX_TOPMOST | WS_EX_NOACTIVATE,
+                wide("STATIC").as_ptr(),
+                wide("Rust Screen test").as_ptr(),
+                WS_POPUP | WS_VISIBLE | style,
+                area.x,
+                area.y,
+                area.width as i32,
+                area.height as i32,
+                null_mut(),
+                null_mut(),
+                null_mut(),
+                null(),
+            );
+            assert!(!window.is_null());
+            UpdateWindow(window);
+            window
+        }
+    }
+
+    #[test]
+    fn covering_window_process() {
+        if std::env::var_os(COVERING_PROCESS).is_none() {
+            return;
+        }
+        filled_window(
+            DesktopRect {
+                x: 200,
+                y: 150,
+                width: 300,
+                height: 200,
+            },
+            DARK,
+        );
+        println!("covering");
+        std::thread::sleep(std::time::Duration::from_secs(20));
+    }
+
+    #[test]
+    #[ignore = "requires an unlocked Windows desktop"]
+    fn a_covered_window_is_captured_without_the_window_in_front() {
+        use std::{
+            io::{BufRead, BufReader},
+            process::{Command, Stdio},
+            time::Duration,
+        };
+        let area = DesktopRect {
+            x: 100,
+            y: 100,
+            width: 300,
+            height: 200,
+        };
+        let window = filled_window(area, WHITE) as usize;
+        std::thread::sleep(Duration::from_millis(300));
+        assert!(!enumerate::is_covered(window, area));
+
+        let mut covering = Command::new(std::env::current_exe().unwrap())
+            .args([
+                "--exact",
+                "platform::tests::covering_window_process",
+                "--nocapture",
+            ])
+            .env(COVERING_PROCESS, "1")
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let ready = BufReader::new(covering.stdout.take().unwrap())
+            .lines()
+            .any(|line| line.unwrap().contains("covering"));
+        std::thread::sleep(Duration::from_millis(300));
+        let covered = enumerate::is_covered(window, area);
+        let on_screen = capture_window(window, false);
+        let alone = capture_window(window, true);
+        let _ = covering.kill();
+        let _ = covering.wait();
+
+        assert!(ready && covered);
+        // 220,170 on the desktop, where the dark window is in front.
+        assert!(on_screen.unwrap().image.get_pixel(120, 70).0[0] < 128);
+        let alone = alone.unwrap();
+        assert_eq!((alone.area, alone.warning), (area, None));
+        assert!(alone.image.pixels().all(|pixel| pixel.0 == [255; 4]));
     }
 
     #[test]

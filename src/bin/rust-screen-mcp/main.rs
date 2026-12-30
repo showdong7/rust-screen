@@ -2,17 +2,20 @@
 //!
 //! Messages are newline-delimited JSON-RPC 2.0 on stdin/stdout; stdout carries
 //! nothing else, and logs go to stderr. Tool calls run on worker threads so a
-//! long interactive selection never blocks `ping` or other requests.
+//! long interactive selection never blocks `ping` or other requests, and so
+//! `notifications/cancelled` can end it.
 //!
 //! This binary is independent of the GUI: it never takes the single-instance lock,
 //! so it works whether or not the Rust Screen window is running.
 
-mod indicator;
 mod tools;
 
 use std::{
     io::{self, BufRead, Write},
-    sync::{Arc, Mutex},
+    sync::{
+        Arc, Mutex, PoisonError,
+        atomic::{AtomicBool, Ordering},
+    },
     thread,
 };
 
@@ -34,12 +37,47 @@ and scale, so an image point maps back to desktop_rect.x + image_x / scale. To r
 capture_region a smaller area instead of raising max_dimension. select_region asks the user to \
 drag an area on screen and waits until they finish or cancel.";
 
+/// Produces the full response message; the flag is set when the client cancels.
+type Work = Box<dyn FnOnce(&AtomicBool) -> Value + Send>;
+
 /// What to send back for one incoming message.
 enum Reply {
     None,
     Now(Value),
-    /// Runs on a worker thread; produces the full response message.
-    Later(Box<dyn FnOnce() -> Value + Send>),
+    /// Runs on a worker thread, registered under the request id so it can be cancelled.
+    Later(Value, Work),
+    /// The client no longer wants the response to this request id.
+    Cancel(Value),
+}
+
+/// Cancellation flags of the tool calls still running, by request id.
+#[derive(Default)]
+struct Running(Mutex<Vec<(Value, Arc<AtomicBool>)>>);
+
+impl Running {
+    fn start(&self, id: Value) -> Arc<AtomicBool> {
+        let cancelled = Arc::new(AtomicBool::new(false));
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .push((id, Arc::clone(&cancelled)));
+        cancelled
+    }
+
+    /// Unknown ids are ignored: the call may have finished just before the notification.
+    fn cancel(&self, id: &Value) {
+        let running = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        for (_, cancelled) in running.iter().filter(|(running, _)| running == id) {
+            cancelled.store(true, Ordering::Release);
+        }
+    }
+
+    fn finish(&self, cancelled: &Arc<AtomicBool>) {
+        self.0
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .retain(|(_, running)| !Arc::ptr_eq(running, cancelled));
+    }
 }
 
 fn success(id: Value, result: Value) -> Value {
@@ -80,8 +118,14 @@ fn handle(message: Value) -> Reply {
         return Reply::None;
     };
     let Some(id) = object.get("id").cloned() else {
-        // Notifications (initialized, cancelled, …) need no reply.
-        return Reply::None;
+        // Notifications need no reply, and only a cancellation needs any action.
+        return match object
+            .get("params")
+            .and_then(|params| params.get("requestId"))
+        {
+            Some(request) if method == "notifications/cancelled" => Reply::Cancel(request.clone()),
+            _ => Reply::None,
+        };
     };
     let params = object.get("params").cloned().unwrap_or(Value::Null);
     match method {
@@ -103,7 +147,10 @@ fn handle(message: Value) -> Reply {
                 .get("arguments")
                 .cloned()
                 .unwrap_or_else(|| json!({}));
-            Reply::Later(Box::new(move || success(id, tools::call(tool, arguments))))
+            Reply::Later(
+                id.clone(),
+                Box::new(move |cancelled| success(id, tools::call(tool, arguments, cancelled))),
+            )
         }
         _ => Reply::Now(failure(
             id,
@@ -128,6 +175,7 @@ fn main() {
         env!("CARGO_PKG_VERSION")
     );
     let output = Arc::new(Mutex::new(io::stdout()));
+    let running = Arc::new(Running::default());
     for line in io::stdin().lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -144,12 +192,20 @@ fn main() {
         match reply {
             Reply::None => {}
             Reply::Now(response) => send(&output, &response),
-            Reply::Later(work) => {
+            Reply::Cancel(id) => running.cancel(&id),
+            Reply::Later(id, work) => {
                 let output = Arc::clone(&output);
+                let running = Arc::clone(&running);
+                // Registered before the next message is read, so a cancellation finds it.
+                let cancelled = running.start(id);
                 thread::spawn(move || {
                     rust_screen::platform::enable_dpi_awareness();
-                    let response = work();
-                    send(&output, &response);
+                    let response = work(&cancelled);
+                    running.finish(&cancelled);
+                    // MCP: a cancelled request gets no response.
+                    if !cancelled.load(Ordering::Acquire) {
+                        send(&output, &response);
+                    }
                 });
             }
         }
@@ -163,8 +219,8 @@ mod tests {
     fn now(message: Value) -> Value {
         match handle(message) {
             Reply::Now(value) => value,
-            Reply::None => panic!("expected an immediate reply, got none"),
-            Reply::Later(_) => panic!("expected an immediate reply, got deferred work"),
+            Reply::None | Reply::Cancel(_) => panic!("expected an immediate reply, got none"),
+            Reply::Later(..) => panic!("expected an immediate reply, got deferred work"),
         }
     }
 
@@ -198,6 +254,32 @@ mod tests {
             handle(json!({ "jsonrpc": "2.0", "id": 9, "result": {} })),
             Reply::None
         ));
+    }
+
+    #[test]
+    fn cancellation_reaches_only_the_named_running_call() {
+        let cancelled = |params: Value| {
+            handle(
+                json!({ "jsonrpc": "2.0", "method": "notifications/cancelled",
+                           "params": params }),
+            )
+        };
+        assert!(matches!(
+            cancelled(json!({ "requestId": 7, "reason": "user pressed stop" })),
+            Reply::Cancel(id) if id == json!(7)
+        ));
+        assert!(matches!(cancelled(json!({})), Reply::None));
+
+        let running = Running::default();
+        let (first, second) = (running.start(json!(7)), running.start(json!("7")));
+        running.cancel(&json!(7));
+        assert!(first.load(Ordering::Acquire));
+        assert!(!second.load(Ordering::Acquire), "ids keep their JSON type");
+        running.finish(&second);
+        running.cancel(&json!("7")); // finished: ignored
+        assert!(!second.load(Ordering::Acquire));
+        running.finish(&first);
+        assert!(running.0.lock().unwrap().is_empty());
     }
 
     #[test]
@@ -246,7 +328,7 @@ mod tests {
                 "jsonrpc": "2.0", "id": 6, "method": "tools/call",
                 "params": { "name": "list_monitors" }
             })),
-            Reply::Later(_)
+            Reply::Later(id, _) if id == json!(6)
         ));
     }
 }

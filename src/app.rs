@@ -15,12 +15,15 @@ use image::RgbaImage;
 use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 use crate::{
-    annotation_render, annotation_ui,
+    annotation_render, annotation_ui, autostart,
     canvas::{self, Canvas},
     config::{self, CaptureMode, ImageFormat, OutputSize, Settings},
     enumerate, export, fonts,
     hotkey::HotkeyService,
-    pin, platform, selector,
+    ocr, pin, platform,
+    recent::{self, Recent},
+    scroll,
+    selector::{self, SelectOptions, Selected},
     single_instance::Activation,
     theme::{self, Palette},
     tray::{TrayEvent, TrayService},
@@ -28,18 +31,35 @@ use crate::{
 };
 
 enum JobResult {
-    /// The original pixels, the preview prepared off the UI thread, the desktop
-    /// position of the image's top-left pixel and the DPI of the monitor it came from.
-    Captured(RgbaImage, egui::ColorImage, CaptureMode, [i32; 2], u32),
+    Captured(Shot),
+    /// An image that already exists as a file.
+    Opened(Shot, PathBuf),
     Cancelled,
     Saved(PathBuf, Option<String>),
     Copied,
     Pinned,
+    Recognized(ocr::Recognized),
 }
 
-#[derive(Clone, Copy)]
+struct Shot {
+    /// The original pixels.
+    image: RgbaImage,
+    /// Prepared off the UI thread.
+    preview: egui::ColorImage,
+    /// The size came from a dragged area rather than a window or the whole desktop.
+    dragged: bool,
+    /// Desktop position of the image's top-left pixel, if it came from the screen.
+    origin: Option<[i32; 2]>,
+    /// DPI of the monitor the image came from.
+    dpi: u32,
+    /// Something the user should know about this image.
+    note: Option<String>,
+}
+
+#[derive(Clone)]
 enum PendingAction {
     Capture(Option<usize>),
+    Open(PathBuf),
     Exit,
 }
 
@@ -47,6 +67,8 @@ pub struct ScreenApp {
     window: usize,
     activation: Arc<Activation>,
     settings: Settings,
+    /// The settings file could not be loaded or backed up, so saving must not replace it.
+    settings_need_backup: bool,
     shortcut_input: String,
     active_shortcut: Option<String>,
     output_input: String,
@@ -62,12 +84,16 @@ pub struct ScreenApp {
     annotation_font: ab_glyph::FontArc,
     pending_action: Option<PendingAction>,
     after_save: Option<PendingAction>,
+    /// `Shot::note` of the open capture, shown until it is saved.
+    capture_note: Option<String>,
     logo: egui::TextureHandle,
     show_about: bool,
+    recent: Option<Recent>,
+    /// Text found in the open image, while its dialog is open.
+    recognized: Option<ocr::Recognized>,
+    autostart: Result<autostart::State, String>,
 }
 
-/// Shown in the About dialog.
-const APP_VERSION: &str = "V0.11.0 beta";
 const WEBSITE_URL: &str = "https://rust-screen.fujin365.cc/";
 const GITHUB_URL: &str = "https://github.com/showdong7/rust-screen";
 
@@ -76,6 +102,11 @@ const LOGO_SIZE: f32 = 32.0;
 /// The 256 px icon is pre-shrunk to this size: egui has no mipmaps, so drawing the
 /// original at 32 pt would alias. 64 px stays sharp up to 200 % display scaling.
 const LOGO_TEXTURE_PX: u32 = 64;
+
+/// The Cargo version as the About dialog and the website write it: "V0.11.0 beta".
+fn display_version(version: &str) -> String {
+    format!("V{}", version.replacen('-', " ", 1))
+}
 
 fn load_logo(ctx: &egui::Context) -> egui::TextureHandle {
     let icon = image::load_from_memory(include_bytes!("../assets/rust-screen.png"))
@@ -96,11 +127,31 @@ fn load_logo(ctx: &egui::Context) -> egui::TextureHandle {
 }
 
 impl ScreenApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, activation: Arc<Activation>) -> Self {
+    /// `start_in_tray` keeps the window hidden, unless there is a problem to report.
+    pub fn new(
+        cc: &eframe::CreationContext<'_>,
+        activation: Arc<Activation>,
+        start_in_tray: bool,
+    ) -> Self {
         configure_style(&cc.egui_ctx);
+        let mut settings_need_backup = false;
         let (settings, error) = match config::load() {
             Ok(settings) => (settings, None),
-            Err(error) => (Settings::default(), Some(error)),
+            Err(error) => {
+                // The defaults used now are saved over this file sooner or later.
+                let error = match config::back_up() {
+                    Ok(Some(backup)) => format!(
+                        "{error}；目前使用預設值，原設定已備份至 {}",
+                        backup.display()
+                    ),
+                    Ok(None) => error,
+                    Err(backup_error) => {
+                        settings_need_backup = true;
+                        format!("{error}；目前使用預設值。{backup_error}，因此不會覆寫原設定檔")
+                    }
+                };
+                (Settings::default(), Some(error))
+            }
         };
         theme::apply(&cc.egui_ctx, settings.theme);
         let window = match cc.window_handle().expect("native window handle").as_raw() {
@@ -124,6 +175,10 @@ impl ScreenApp {
             (Some(first), Some(second)) => Some(format!("{first}；{second}")),
             (first, second) => first.or(second),
         };
+        if start_in_tray && tray.is_some() && error.is_none() {
+            hidden_in_tray.store(true, Ordering::Release);
+            autostart::keep_hidden(window, hidden_in_tray.clone());
+        }
         activation.bind(cc.egui_ctx.clone(), window, hidden_in_tray.clone());
         Self {
             window,
@@ -131,6 +186,7 @@ impl ScreenApp {
             shortcut_input: settings.shortcut.clone(),
             output_input: settings.output_dir.to_string_lossy().into_owned(),
             settings,
+            settings_need_backup,
             active_shortcut,
             hotkeys,
             tray,
@@ -146,8 +202,12 @@ impl ScreenApp {
             annotation_font: annotation_render::load_font(),
             pending_action: None,
             after_save: None,
+            capture_note: None,
             logo: load_logo(&cc.egui_ctx),
             show_about: false,
+            recent: None,
+            recognized: None,
+            autostart: autostart::state(),
         }
     }
 
@@ -186,9 +246,17 @@ impl ScreenApp {
         ctx.request_repaint();
     }
 
+    fn save_settings(&mut self) -> Result<(), String> {
+        if self.settings_need_backup {
+            config::back_up().map_err(|error| format!("設定未儲存，以保留原設定檔。{error}"))?;
+            self.settings_need_backup = false;
+        }
+        config::save(&self.settings)
+    }
+
     fn persist(&mut self) {
         self.settings_changed = None;
-        if let Err(error) = config::save(&self.settings) {
+        if let Err(error) = self.save_settings() {
             self.message(error, true);
         }
     }
@@ -204,6 +272,7 @@ impl ScreenApp {
     fn perform_action(&mut self, ctx: &egui::Context, action: PendingAction) {
         match action {
             PendingAction::Capture(target) => self.capture(ctx, target),
+            PendingAction::Open(path) => self.open_file(ctx, path),
             PendingAction::Exit => self.request_exit(ctx),
         }
     }
@@ -232,7 +301,7 @@ impl ScreenApp {
                 .spacing([14.0, 8.0])
                 .show(ui, |ui| {
                     ui.label(RichText::new("版本").strong());
-                    ui.label(APP_VERSION);
+                    ui.label(display_version(env!("CARGO_PKG_VERSION")));
                     ui.end_row();
                     ui.label(RichText::new("官網").strong());
                     ui.hyperlink_to(WEBSITE_URL, WEBSITE_URL);
@@ -252,7 +321,7 @@ impl ScreenApp {
     }
 
     fn unsaved_dialog(&mut self, ctx: &egui::Context) {
-        let Some(action) = self.pending_action else {
+        let Some(action) = self.pending_action.clone() else {
             return;
         };
         let mut choice = 0;
@@ -276,7 +345,7 @@ impl ScreenApp {
                     if ui
                         .button(match action {
                             PendingAction::Exit => "儲存並退出",
-                            PendingAction::Capture(_) => "儲存後繼續",
+                            _ => "儲存後繼續",
                         })
                         .clicked()
                     {
@@ -285,7 +354,7 @@ impl ScreenApp {
                     if ui
                         .button(match action {
                             PendingAction::Exit => "捨棄並退出",
-                            PendingAction::Capture(_) => "捨棄並繼續",
+                            _ => "捨棄並繼續",
                         })
                         .clicked()
                     {
@@ -353,6 +422,121 @@ impl ScreenApp {
         });
     }
 
+    /// Reads the text in the current image as it looks now, so masked areas stay masked.
+    fn recognize_text(&mut self, ctx: &egui::Context) {
+        if self.job.is_some() {
+            return;
+        }
+        let Some(canvas) = &mut self.canvas else {
+            return;
+        };
+        canvas.annotations.finish_text();
+        let image = Arc::clone(&canvas.image);
+        let document = canvas.annotations.document.clone();
+        let font = self.annotation_font.clone();
+        let language = self.settings.ocr_language.clone();
+        let (sender, receiver) = mpsc::channel();
+        self.job = Some(receiver);
+        self.message("正在辨識文字…", false);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = annotation_render::compose(&image, &document.items, &font, document.view)
+                .and_then(|image| ocr::recognize(&image, &language))
+                .map(JobResult::Recognized);
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn recognized_dialog(&mut self, ctx: &egui::Context) {
+        let busy = self.job.is_some();
+        let Some(result) = &mut self.recognized else {
+            return;
+        };
+        let (mut copy, mut close, mut language) = (false, false, None);
+        let response = egui::Modal::new(egui::Id::new("recognized_text")).show(ctx, |ui| {
+            let colors = Palette::for_ui(ui);
+            ui.set_width(560.0);
+            ui.horizontal(|ui| {
+                ui.heading("擷取到的文字");
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    ui.add_enabled_ui(!busy, |ui| {
+                        let name = |tag: &str| {
+                            let mut languages = result.languages.iter();
+                            languages
+                                .find(|language| language.tag == tag)
+                                .map_or(tag, |language| &language.name)
+                                .to_owned()
+                        };
+                        egui::ComboBox::from_id_salt("ocr_language")
+                            .selected_text(name(&result.language))
+                            .width(170.0)
+                            .show_ui(ui, |ui| {
+                                for choice in &result.languages {
+                                    let selected = choice.tag == result.language;
+                                    if ui.selectable_label(selected, &choice.name).clicked()
+                                        && !selected
+                                    {
+                                        language = Some(choice.tag.clone());
+                                    }
+                                }
+                            });
+                        ui.label("語言");
+                    });
+                    if busy {
+                        ui.spinner();
+                    }
+                });
+            });
+            ui.add_space(6.0);
+            let height = (ctx.content_rect().height() - 260.0).clamp(160.0, 420.0);
+            egui::ScrollArea::vertical()
+                .max_height(height)
+                .min_scrolled_height(height)
+                .show(ui, |ui| {
+                    ui.add_enabled(
+                        !busy,
+                        egui::TextEdit::multiline(&mut result.text)
+                            .hint_text("沒有找到文字，可改選其他語言再試一次。")
+                            .desired_rows(8)
+                            .desired_width(f32::INFINITY),
+                    );
+                });
+            ui.label(
+                RichText::new(
+                    "由 Windows 內建功能在本機辨識，圖片不會上傳。結果可能有誤，可直接修改。",
+                )
+                .small()
+                .color(colors.muted),
+            );
+            ui.add_space(8.0);
+            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                close = ui.button("關閉").clicked();
+                copy = ui
+                    .add_enabled(
+                        !busy && !result.text.is_empty(),
+                        egui::Button::new(RichText::new("全部複製").color(colors.accent)),
+                    )
+                    .clicked();
+            });
+        });
+        close |= response.should_close();
+        if copy {
+            ctx.copy_text(result.text.clone());
+        }
+        if copy || close {
+            self.recognized = None;
+        }
+        if copy {
+            self.message("文字已複製到剪貼簿", false);
+        }
+        if let Some(language) = language {
+            self.settings.ocr_language = language;
+            self.settings_changed = Some(Instant::now());
+            self.recognize_text(ctx);
+        }
+    }
+
     /// Opens the current image (with annotations, without the watermark) in a pin.
     fn pin_capture(&mut self, ctx: &egui::Context) {
         if self.job.is_some() {
@@ -365,10 +549,12 @@ impl ScreenApp {
         let image = Arc::clone(&canvas.image);
         let document = canvas.annotations.document.clone();
         // Where the visible (cropped) image was on the desktop when it was captured.
-        let at = [
-            canvas.origin[0].saturating_add(document.view.x as i32),
-            canvas.origin[1].saturating_add(document.view.y as i32),
-        ];
+        let at = canvas.origin.map(|[x, y]| {
+            [
+                x.saturating_add(document.view.x as i32),
+                y.saturating_add(document.view.y as i32),
+            ]
+        });
         let font = self.annotation_font.clone();
         let (sender, receiver) = mpsc::channel();
         self.job = Some(receiver);
@@ -378,9 +564,7 @@ impl ScreenApp {
             let repaint = ctx.clone();
             let result = annotation_render::compose(&image, &document.items, &font, document.view)
                 .and_then(|image| {
-                    pin::open(image.into_owned(), Some(at), move || {
-                        repaint.request_repaint()
-                    })
+                    pin::open(image.into_owned(), at, move || repaint.request_repaint())
                 })
                 .map(|_| JobResult::Pinned);
             let _ = sender.send(result);
@@ -388,20 +572,108 @@ impl ScreenApp {
         });
     }
 
-    fn capture(&mut self, ctx: &egui::Context, target: Option<usize>) {
+    /// Whether the open image can be replaced now. Asks about unsaved changes first and
+    /// continues with `action` afterwards.
+    fn can_replace_image(&mut self, action: PendingAction) -> bool {
         if self.job.is_some() || self.quitting || self.pending_action.is_some() {
-            return;
+            return false;
         }
+        self.recent = None;
+        self.recognized = None;
         if let Some(canvas) = &mut self.canvas {
             canvas.annotations.finish_gesture();
         }
         if self.unsaved_annotations() {
-            self.pending_action = Some(PendingAction::Capture(target));
+            self.pending_action = Some(action);
             platform::restore_window(self.window, true);
-            return;
+            return false;
         }
         if self.editing() {
             self.message("請先儲存或取消目前的選取範圍", false);
+            return false;
+        }
+        true
+    }
+
+    /// Opens a saved capture in the editor.
+    fn open_file(&mut self, ctx: &egui::Context, path: PathBuf) {
+        if !self.can_replace_image(PendingAction::Open(path.clone())) {
+            return;
+        }
+        let (sender, receiver) = mpsc::channel();
+        self.job = Some(receiver);
+        self.message("正在開啟圖片…", false);
+        let ctx = ctx.clone();
+        thread::spawn(move || {
+            let result = recent::load(&path).map(|image| {
+                let shot = Shot {
+                    preview: canvas::preview_image(&image),
+                    image,
+                    dragged: false,
+                    origin: None,
+                    // Already saved at its output size.
+                    dpi: export::BASE_DPI,
+                    note: None,
+                };
+                JobResult::Opened(shot, path)
+            });
+            let _ = sender.send(result);
+            ctx.request_repaint();
+        });
+    }
+
+    fn open_recent(&mut self, ctx: &egui::Context) {
+        let folder = self.output_input.trim();
+        if folder.is_empty() {
+            self.message("請先輸入儲存資料夾", true);
+            return;
+        }
+        self.recent = Some(Recent::open(ctx, PathBuf::from(folder)));
+    }
+
+    fn recent_dialog(&mut self, ctx: &egui::Context) {
+        let busy = self.job.is_some() || self.quitting;
+        let Some(dialog) = &mut self.recent else {
+            return;
+        };
+        let (chosen, close) = dialog.show(ctx, busy);
+        if close {
+            self.recent = None;
+        }
+        let Some((action, path)) = chosen else {
+            return;
+        };
+        match action {
+            recent::Action::Edit => self.open_file(ctx, path),
+            recent::Action::Locate => {
+                if let Err(error) = recent::locate(&path) {
+                    self.message(error, true);
+                }
+            }
+            recent::Action::Copy | recent::Action::Pin => {
+                let (sender, receiver) = mpsc::channel();
+                self.job = Some(receiver);
+                self.recent = None;
+                self.message("正在讀取圖片…", false);
+                let ctx = ctx.clone();
+                thread::spawn(move || {
+                    let repaint = ctx.clone();
+                    let result = recent::load(&path).and_then(|image| {
+                        if action == recent::Action::Copy {
+                            return export::copy_image(&image).map(|()| JobResult::Copied);
+                        }
+                        pin::open(image, None, move || repaint.request_repaint())
+                            .map(|_| JobResult::Pinned)
+                    });
+                    let _ = sender.send(result);
+                    ctx.request_repaint();
+                });
+            }
+        }
+    }
+
+    fn capture(&mut self, ctx: &egui::Context, target: Option<usize>) {
+        if !self.can_replace_image(PendingAction::Capture(target)) {
             return;
         }
         let mode = self.settings.mode;
@@ -409,6 +681,7 @@ impl ScreenApp {
             .settings
             .fixed_size
             .then_some([self.settings.crop_width, self.settings.crop_height]);
+        let uncovered = self.settings.uncovered_windows;
         let delay = self.settings.delay_ms;
         let target = target.filter(|target| *target != self.window);
         let (sender, receiver) = mpsc::channel();
@@ -422,34 +695,79 @@ impl ScreenApp {
             thread::sleep(Duration::from_millis(delay));
             platform::enable_dpi_awareness();
             let result = (|| {
-                let bounds = if mode == CaptureMode::Window {
-                    platform::window_bounds(target.unwrap_or_else(platform::foreground_window))?
-                } else {
-                    platform::desktop_bounds()?
-                };
-                let (area, image) = if mode == CaptureMode::Region {
-                    // The selector draws straight from the native capture bitmap and
-                    // converts only the selected pixels.
-                    let Some(selected) =
-                        selector::select_area(platform::capture_bitmap(bounds)?, bounds, fixed)?
-                    else {
-                        return Ok(JobResult::Cancelled);
-                    };
-                    selected
-                } else {
-                    (bounds, platform::capture(bounds)?)
+                let mut dragged = false;
+                let mut note = None;
+                let (area, image) = match mode {
+                    CaptureMode::Region => {
+                        let bounds = platform::desktop_bounds()?;
+                        let options = SelectOptions {
+                            fixed,
+                            windows: enumerate::selectable_windows(),
+                            stop: None,
+                        };
+                        // The selector draws straight from the native capture bitmap and
+                        // converts only the selected pixels.
+                        let Some(Selected {
+                            area,
+                            image,
+                            window,
+                        }) = selector::select(platform::capture_bitmap(bounds)?, bounds, options)?
+                        else {
+                            return Ok(JobResult::Cancelled);
+                        };
+                        dragged = window.is_none();
+                        // The frozen screenshot already shows a window that nothing covers.
+                        match window.filter(|_| uncovered).map(|window| {
+                            let covered = enumerate::frame_bounds(window)
+                                .is_some_and(|frame| enumerate::is_covered(window, frame));
+                            (window, covered)
+                        }) {
+                            Some((window, true)) => {
+                                let shot = platform::capture_window(window, true)?;
+                                note = shot.warning;
+                                (shot.area, shot.image)
+                            }
+                            _ => (area, image),
+                        }
+                    }
+                    CaptureMode::Desktop => {
+                        let bounds = platform::desktop_bounds()?;
+                        (bounds, platform::capture(bounds)?)
+                    }
+                    CaptureMode::Scroll => {
+                        let bounds = platform::desktop_bounds()?;
+                        let options = SelectOptions {
+                            windows: enumerate::selectable_windows(),
+                            ..SelectOptions::default()
+                        };
+                        let Some(selected) =
+                            selector::select(platform::capture_bitmap(bounds)?, bounds, options)?
+                        else {
+                            return Ok(JobResult::Cancelled);
+                        };
+                        let result = scroll::capture(selected.area, selected.window)?;
+                        note = result.note;
+                        (selected.area, result.image)
+                    }
+                    CaptureMode::Window => {
+                        let window = target.unwrap_or_else(platform::foreground_window);
+                        let shot = platform::capture_window(window, uncovered)?;
+                        note = shot.warning;
+                        (shot.area, shot.image)
+                    }
                 };
                 let preview = canvas::preview_image(&image);
                 let dpi = enumerate::monitors()
                     .map(|monitors| enumerate::dpi_for(&monitors, area))
                     .unwrap_or(export::BASE_DPI);
-                Ok(JobResult::Captured(
+                Ok(JobResult::Captured(Shot {
                     image,
                     preview,
-                    mode,
-                    [area.x, area.y],
+                    dragged,
+                    origin: Some([area.x, area.y]),
                     dpi,
-                ))
+                    note,
+                }))
             })();
             let _ = sender.send(result);
             platform::restore_window(window, true);
@@ -519,8 +837,17 @@ impl ScreenApp {
         };
         self.job = None;
         match result {
-            Ok(JobResult::Captured(image, preview, mode, origin, dpi)) => {
-                if mode == CaptureMode::Region && !self.settings.fixed_size {
+            Ok(JobResult::Captured(shot)) => {
+                let Shot {
+                    image,
+                    preview,
+                    dragged,
+                    origin,
+                    dpi,
+                    note,
+                } = shot;
+                self.capture_note = note;
+                if dragged && !self.settings.fixed_size {
                     self.settings.crop_width = image.width();
                     self.settings.crop_height = image.height();
                     self.settings_changed = Some(Instant::now());
@@ -536,17 +863,31 @@ impl ScreenApp {
                     self.canvas = Some(canvas);
                     self.message(
                         format!(
-                            "已擷取 {} × {} px，尚未儲存：可標註、馬賽克或模糊後按「儲存 {}」（Ctrl+S）",
+                            "已擷取 {} × {} px，尚未儲存：可標註、馬賽克或模糊後按「儲存 {}」（Ctrl+S）{}",
                             view.width,
                             view.height,
-                            self.settings.export.format.label()
+                            self.settings.export.format.label(),
+                            self.capture_note
+                                .as_ref()
+                                .map(|note| format!("。{note}"))
+                                .unwrap_or_default()
                         ),
-                        false,
+                        self.capture_note.is_some(),
                     );
                 } else {
                     self.canvas = Some(canvas);
                     self.save_capture(ctx);
                 }
+            }
+            Ok(JobResult::Opened(shot, path)) => {
+                let mut canvas = Canvas::new(ctx, shot.image, shot.preview, &self.settings);
+                canvas.dpi = shot.dpi;
+                self.capture_note = None;
+                self.canvas = Some(canvas);
+                self.message(
+                    format!("已開啟 {}；修改後會另存新檔，不會覆寫原檔", path.display()),
+                    false,
+                );
             }
             Ok(JobResult::Cancelled) => self.message("已取消螢幕選取", false),
             Ok(JobResult::Saved(path, warning)) => {
@@ -554,11 +895,14 @@ impl ScreenApp {
                     canvas.annotations.saved();
                     canvas.never_saved = false;
                 }
+                let note = self.capture_note.take();
                 if let Some(warning) = warning {
                     self.message(
                         format!("已儲存 {}；剪貼簿失敗：{warning}", path.display()),
                         true,
                     );
+                } else if let Some(note) = note {
+                    self.message(format!("已儲存 {}。{note}", path.display()), true);
                 } else {
                     self.message(
                         format!(
@@ -582,7 +926,12 @@ impl ScreenApp {
                 "已釘選到桌面：拖曳移動、滾輪縮放、Ctrl+滾輪調整透明度；雙擊或 Esc 關閉，右鍵開啟選單",
                 false,
             ),
+            Ok(JobResult::Recognized(result)) => {
+                self.message("文字辨識完成", false);
+                self.recognized = Some(result);
+            }
             Err(error) => {
+                self.recognized = None;
                 self.pending_action = self.after_save.take();
                 self.message(error, true);
             }
@@ -600,6 +949,7 @@ impl ScreenApp {
             CaptureMode::Region,
             CaptureMode::Desktop,
             CaptureMode::Window,
+            CaptureMode::Scroll,
         ] {
             ui.add_enabled_ui(!busy && !editing, |ui| {
                 if ui
@@ -613,13 +963,32 @@ impl ScreenApp {
         ui.add_space(10.0);
         let hint = match self.settings.mode {
             CaptureMode::Region if self.settings.edit_before_save => {
-                "直接在螢幕拖曳選取，放開後進入編輯；Esc 或右鍵取消。"
+                "點一下視窗，或拖曳選取範圍，放開後進入編輯；Esc 或右鍵取消。"
             }
-            CaptureMode::Region => "直接在螢幕拖曳選取，放開即儲存；Esc 或右鍵取消。",
+            CaptureMode::Region => "點一下視窗，或拖曳選取範圍，放開即儲存；Esc 或右鍵取消。",
             CaptureMode::Desktop => "擷取所有螢幕，保留原始像素。",
+            CaptureMode::Scroll => {
+                "選取要捲動的範圍（可點一下視窗），程式會自動往下捲，接成一張長圖。按 Esc 或移動滑鼠可提前停止。"
+            }
             CaptureMode::Window => "快捷鍵擷取目前前景視窗；按鈕則擷取本程式隱藏後的前景視窗。",
         };
         ui.label(RichText::new(hint).small().color(colors.muted));
+        if matches!(
+            self.settings.mode,
+            CaptureMode::Region | CaptureMode::Window
+        ) {
+            ui.add_enabled_ui(!busy && !editing, |ui| {
+                if ui
+                    .checkbox(&mut self.settings.uncovered_windows, "視窗截圖排除遮擋物")
+                    .on_hover_text(
+                        "視窗被其他程式遮住或超出螢幕時，改由視窗自行繪製完整內容。\n少數程式不支援，會自動改拍螢幕上的畫面。",
+                    )
+                    .changed()
+                {
+                    self.settings_changed = Some(Instant::now());
+                }
+            });
+        }
         if self.settings.mode == CaptureMode::Region {
             ui.add_enabled_ui(!busy && !editing, |ui| {
                 let mut changed = ui
@@ -760,6 +1129,7 @@ impl ScreenApp {
                 .small()
                 .color(colors.muted),
         );
+        self.autostart_control(ui);
 
         ui.add_space(22.0);
         section(ui, "04", "輸出尺寸與格式");
@@ -781,6 +1151,35 @@ impl ScreenApp {
                 .small()
                 .color(colors.muted),
         );
+    }
+
+    fn autostart_control(&mut self, ui: &mut egui::Ui) {
+        use autostart::State;
+        let colors = Palette::for_ui(ui);
+        // Task Manager or another copy may have changed it in the meantime.
+        if ui.input(|input| input.events.contains(&egui::Event::WindowFocused(true))) {
+            self.autostart = autostart::state();
+        }
+        let mut enabled = matches!(self.autostart, Ok(State::On | State::Blocked));
+        if ui
+            .checkbox(&mut enabled, "登入 Windows 時自動啟動")
+            .on_hover_text("啟動後縮在系統匣，不顯示視窗；快捷鍵可直接使用。")
+            .changed()
+        {
+            self.autostart = autostart::set(enabled);
+        }
+        let hint = match &self.autostart {
+            Ok(State::Off | State::On) => return,
+            Ok(State::Blocked) => {
+                "已在 Windows 的「啟動應用程式」中停用，請到工作管理員的「啟動應用程式」重新啟用。"
+                    .to_owned()
+            }
+            Ok(State::OtherCopy(command)) => {
+                format!("目前自動啟動的是另一份程式：{command}。勾選後改為啟動這一份。")
+            }
+            Err(error) => error.clone(),
+        };
+        ui.label(RichText::new(hint).small().color(colors.error));
     }
 
     /// Returns whether any output size or format setting changed.
@@ -1048,6 +1447,13 @@ impl ScreenApp {
                 "截圖預覽"
             });
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                if ui
+                    .add_enabled(!busy && !editing, egui::Button::new("最近截圖"))
+                    .on_hover_text("開啟、複製或釘選儲存資料夾中最近的截圖")
+                    .clicked()
+                {
+                    self.open_recent(ctx);
+                }
                 if let Some(canvas) = &self.canvas {
                     ui.label(
                         RichText::new(format!(
@@ -1067,17 +1473,22 @@ impl ScreenApp {
             });
             let style = canvas.annotations.style;
             let color = style.color.to_srgba_unmultiplied();
+            let marker_color = style.marker_color.to_srgba_unmultiplied();
             if self.settings.annotation_color != color
                 || self.settings.annotation_width != style.width
                 || self.settings.annotation_font_size != style.font_size
                 || self.settings.annotation_filled != style.filled
                 || self.settings.annotation_strength != style.strength
+                || self.settings.annotation_marker_color != marker_color
+                || self.settings.annotation_marker_width != style.marker_width
             {
                 self.settings.annotation_color = color;
                 self.settings.annotation_width = style.width;
                 self.settings.annotation_font_size = style.font_size;
                 self.settings.annotation_filled = style.filled;
                 self.settings.annotation_strength = style.strength;
+                self.settings.annotation_marker_color = marker_color;
+                self.settings.annotation_marker_width = style.marker_width;
                 self.settings_changed = Some(Instant::now());
             }
             ui.add_space(6.0);
@@ -1152,6 +1563,8 @@ impl ScreenApp {
         let mut copy = false;
         let mut refine = false;
         let mut pin = false;
+        let mut recognize = false;
+        let ocr_hint = "辨識圖片中的文字，已遮蔽的部分維持遮蔽";
         let pin_hint = "以獨立視窗固定在最上層：拖曳移動、滾輪縮放，雙擊或 Esc 關閉";
         let format_label = self.settings.export.format.label();
         if self.canvas.is_some() {
@@ -1172,10 +1585,12 @@ impl ScreenApp {
                             .clicked();
                         copy = ui.button("複製圖片").clicked();
                         pin = ui.button("釘選到桌面").on_hover_text(pin_hint).clicked();
+                        recognize = ui.button("擷取文字").on_hover_text(ocr_hint).clicked();
                         refine = ui.button("調整範圍").clicked();
                     } else {
                         copy = ui.button("複製圖片").clicked();
                         pin = ui.button("釘選到桌面").on_hover_text(pin_hint).clicked();
+                        recognize = ui.button("擷取文字").on_hover_text(ocr_hint).clicked();
                         if ui.button("開啟儲存位置").clicked() {
                             self.open_output();
                         }
@@ -1285,6 +1700,9 @@ impl ScreenApp {
         if pin {
             self.pin_capture(ctx);
         }
+        if recognize {
+            self.recognize_text(ctx);
+        }
         if self.job.is_none()
             && !busy
             && let Some(canvas) = &mut self.canvas
@@ -1310,6 +1728,12 @@ impl eframe::App for ScreenApp {
         {
             match event {
                 TrayEvent::Open => platform::restore_window(self.window, true),
+                TrayEvent::Recent => {
+                    platform::restore_window(self.window, true);
+                    if self.pending_action.is_none() && !self.editing() {
+                        self.open_recent(ctx);
+                    }
+                }
                 TrayEvent::Exit => self.request_exit(ctx),
                 TrayEvent::Error(error) => {
                     self.tray = None;
@@ -1439,12 +1863,14 @@ impl eframe::App for ScreenApp {
             ui.add_space(10.0);
             self.preview(ui, ctx);
         });
+        self.recent_dialog(ctx);
+        self.recognized_dialog(ctx);
         self.unsaved_dialog(ctx);
         self.about_dialog(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {
-        if let Err(error) = config::save(&self.settings) {
+        if let Err(error) = self.save_settings() {
             eprintln!("{error}");
         }
     }
@@ -1485,4 +1911,15 @@ fn configure_style(ctx: &egui::Context) {
     }
     ctx.set_fonts(definitions);
     theme::configure(ctx);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn about_dialog_version_comes_from_the_cargo_version() {
+        assert_eq!(display_version("0.11.0-beta"), "V0.11.0 beta");
+        assert_eq!(display_version("1.0.0"), "V1.0.0");
+    }
 }

@@ -55,7 +55,7 @@ pub fn handles(item: &Annotation, bounds: Rect) -> Vec<(Handle, Pos2)> {
         (Handle::BottomRight, bounds.right_bottom()),
         (Handle::BottomLeft, bounds.left_bottom()),
     ];
-    if item.tool != Tool::Text {
+    if !item.tool.is_text_sized() {
         result.extend([
             (Handle::Top, bounds.center_top()),
             (Handle::Right, bounds.right_center()),
@@ -123,7 +123,7 @@ pub fn resize(
             bounds.center().y
         },
     );
-    if original.tool == Tool::Text {
+    if original.tool.is_text_sized() {
         let diagonal = bounds.size() * direction;
         let factor = ((target - anchor).dot(diagonal) / diagonal.length_sq().max(0.0001)).clamp(
             8.0 / original.style.font_size,
@@ -175,6 +175,7 @@ pub fn resize(
             anchor.y.max(corner.y)
         },
     );
+    item.fit_points(bounds, Rect::from_two_pos(item.start, item.end));
     item
 }
 
@@ -194,6 +195,7 @@ mod tests {
                 font_size: 32.0,
                 filled: false,
                 strength: 12.0,
+                ..Style::default()
             },
         );
         item.end = Pos2::new(260.0, 180.0);

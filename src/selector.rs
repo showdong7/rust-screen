@@ -11,7 +11,11 @@ use windows_sys::Win32::{
     Graphics::Gdi::*,
     System::LibraryLoader::GetModuleHandleW,
     UI::{
-        Input::KeyboardAndMouse::{ReleaseCapture, SetCapture, SetFocus},
+        HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
+        Input::KeyboardAndMouse::{
+            GetKeyState, ReleaseCapture, SetCapture, SetFocus, VK_DOWN, VK_ESCAPE, VK_LEFT,
+            VK_RETURN, VK_RIGHT, VK_SHIFT, VK_UP,
+        },
         WindowsAndMessaging::*,
     },
 };
@@ -23,12 +27,49 @@ use crate::{
 
 /// Black at 60% opacity leaves 40% of the original, matching the former 2/5 dimming.
 const DIM_ALPHA: u8 = 153;
+/// How often [`select`] checks `SelectOptions::stop`.
+const STOP_CHECK_MS: u32 = 100;
+/// Moving less than this after pressing on a highlighted window still counts as a click.
+const DRAG_THRESHOLD: f32 = 4.0;
+/// Source pixels shown along each side of the magnifier; odd, so one is in the centre.
+const MAGNIFIER_SPAN: i32 = 15;
+/// Side of one magnified pixel at 100 % display scaling.
+const MAGNIFIER_CELL: i32 = 9;
+const PANEL_WIDTH: i32 = 470;
+const PANEL_TEXT_HEIGHT: i32 = 68;
+const PANEL_MARGIN: i32 = 12;
+
+/// What the user may select, and when to give up.
+#[derive(Default)]
+pub struct SelectOptions<'a> {
+    /// Positions a rectangle of this size instead of dragging one out.
+    pub fixed: Option<[u32; 2]>,
+    /// Windows that light up under the pointer and are selected with a click, topmost
+    /// first (see `enumerate::selectable_windows`). Not used with `fixed`.
+    pub windows: Vec<(usize, DesktopRect)>,
+    /// The overlay closes without a result soon after this becomes true, for selections
+    /// requested by something other than the user.
+    pub stop: Option<&'a dyn Fn() -> bool>,
+}
+
+/// A confirmed selection.
+pub struct Selected {
+    /// The chosen area in desktop coordinates.
+    pub area: DesktopRect,
+    pub image: RgbaImage,
+    /// The window that was clicked, unless an area was dragged out.
+    pub window: Option<usize>,
+}
 
 #[derive(Debug)]
 struct Selection {
     width: u32,
     height: u32,
     fixed: Option<[u32; 2]>,
+    /// Selectable windows in screenshot pixels, topmost first.
+    targets: Vec<(usize, CropRect)>,
+    /// The entry of `targets` that is highlighted, until a drag starts.
+    snapped: Option<usize>,
     origin: Option<[f32; 2]>,
     pointer: [f32; 2],
     crop: Option<CropRect>,
@@ -40,6 +81,8 @@ impl Selection {
             width,
             height,
             fixed,
+            targets: Vec::new(),
+            snapped: None,
             origin: None,
             pointer: [0.0, 0.0],
             crop: None,
@@ -63,13 +106,38 @@ impl Selection {
             crop.fit(self.width, self.height);
             self.crop = Some(crop);
         } else if let Some(origin) = self.origin {
+            let moved = (self.pointer[0] - origin[0]).hypot(self.pointer[1] - origin[1]);
+            if self.snapped.is_some() && moved < DRAG_THRESHOLD {
+                return;
+            }
+            self.snapped = None;
             self.crop = Some(CropRect::from_points(
                 origin,
                 self.pointer,
                 self.width,
                 self.height,
             ));
+        } else {
+            let [x, y] = self.pointer.map(|value| value as u32);
+            self.snapped = self.targets.iter().position(|(_, area)| {
+                (area.x..area.x + area.width).contains(&x)
+                    && (area.y..area.y + area.height).contains(&y)
+            });
+            self.crop = self.snapped.map(|index| self.targets[index].1);
         }
+    }
+
+    /// The window that is highlighted instead of a dragged area.
+    fn window(&self) -> Option<usize> {
+        self.snapped.map(|index| self.targets[index].0)
+    }
+
+    /// The screenshot pixel under the pointer.
+    fn pixel(&self) -> [i32; 2] {
+        [
+            (self.pointer[0] as i32).min(self.width as i32 - 1),
+            (self.pointer[1] as i32).min(self.height as i32 - 1),
+        ]
     }
 
     fn begin(&mut self, point: [f32; 2]) {
@@ -84,8 +152,9 @@ impl Selection {
         self.origin?;
         self.update(point);
         self.origin = None;
-        self.crop
-            .filter(|crop| self.fixed.is_some() || (crop.width >= 2 && crop.height >= 2))
+        self.crop.filter(|crop| {
+            self.fixed.is_some() || self.snapped.is_some() || (crop.width >= 2 && crop.height >= 2)
+        })
     }
 }
 
@@ -99,6 +168,8 @@ impl Drop for Brush {
 
 struct State {
     selection: Selection,
+    /// Desktop position of the screenshot's top-left pixel, to show real coordinates.
+    desktop_origin: [i32; 2],
     /// The native capture itself; it is never modified.
     original: Bitmap,
     /// Offscreen composition target. Dimming is applied per damaged rectangle, so no
@@ -124,6 +195,7 @@ impl State {
         let (width, height) = (original.width(), original.height());
         Ok(Self {
             selection: Selection::new(width, height, fixed),
+            desktop_origin: [0, 0],
             frame: Bitmap::blank(width, height)?,
             black: Bitmap::blank(1, 1)?, // new DIB sections are zero-filled
             original,
@@ -133,6 +205,15 @@ impl State {
             armed: false,
             result: None,
         })
+    }
+
+    /// What is on screen now, to work out later which parts need repainting.
+    fn shown(&self, hwnd: HWND) -> ([f32; 2], Option<CropRect>, RECT) {
+        (
+            self.selection.pointer,
+            self.selection.crop,
+            self.hint_rect(hwnd),
+        )
     }
 
     fn pointer(&self, hwnd: HWND) -> [f32; 2] {
@@ -244,9 +325,11 @@ impl State {
                 }
             }
 
-            let x = label.left;
-            let y = label.top;
             FillRect(dc, &raw const label, self.background.0);
+            let x = label.left;
+            // Only as tall as the text when there is no room for the magnifier.
+            let y = label.bottom - PANEL_TEXT_HEIGHT;
+            let side = y - label.top - PANEL_MARGIN;
             let dimensions = self
                 .selection
                 .crop
@@ -254,11 +337,16 @@ impl State {
                 .unwrap_or_else(|| "直接在螢幕拖曳選取範圍".into());
             let hint = if self.selection.fixed.is_some() {
                 "固定尺寸：移動或拖曳定位，放開完成｜Esc / 右鍵取消"
+            } else if self.selection.snapped.is_some() {
+                "點一下擷取此視窗，或按住左鍵拖曳範圍｜Esc / 右鍵取消"
             } else {
                 "按住左鍵拖曳，放開完成｜Esc / 右鍵取消"
             };
             let previous = SelectObject(dc, GetStockObject(DEFAULT_GUI_FONT));
             SetBkMode(dc, TRANSPARENT as i32);
+            if side >= MAGNIFIER_SPAN {
+                self.draw_magnifier(dc, x + PANEL_MARGIN, label.top + PANEL_MARGIN, side);
+            }
             SetTextColor(dc, 0x00B9D74E);
             let title = wide(&dimensions);
             let mut title_rect = RECT {
@@ -296,6 +384,93 @@ impl State {
         }
     }
 
+    /// The pixels around the pointer, enlarged, with the position and colour of the one
+    /// in the centre beside them.
+    fn draw_magnifier(&self, dc: HDC, left: i32, top: i32, side: i32) {
+        let cell = side / MAGNIFIER_SPAN;
+        let side = cell * MAGNIFIER_SPAN;
+        let half = MAGNIFIER_SPAN / 2;
+        let [x, y] = self.selection.pixel();
+        // The part of the magnified square that lies inside the screenshot.
+        let span = |centre: i32, size: u32| {
+            let start = (centre - half).max(0);
+            let end = (centre + half + 1).min(size as i32);
+            (start, end - start, (start - (centre - half)) * cell)
+        };
+        let (source_x, columns, offset_x) = span(x, self.selection.width);
+        let (source_y, rows, offset_y) = span(y, self.selection.height);
+        let square = |left: i32, top: i32, side: i32| RECT {
+            left,
+            top,
+            right: left + side,
+            bottom: top + side,
+        };
+        let whole = square(left, top, side);
+        // SAFETY: both DCs belong to State; drawing is clipped to the damaged rectangle
+        // by the caller, which also restores every DC attribute changed here.
+        unsafe {
+            FillRect(dc, &raw const whole, GetStockObject(BLACK_BRUSH));
+            SetStretchBltMode(dc, COLORONCOLOR);
+            StretchBlt(
+                dc,
+                left + offset_x,
+                top + offset_y,
+                columns * cell,
+                rows * cell,
+                self.original.dc,
+                source_x,
+                source_y,
+                columns,
+                rows,
+                SRCCOPY,
+            );
+            // Around the centre pixel, not over it.
+            let centre = square(left + half * cell - 1, top + half * cell - 1, cell + 2);
+            FrameRect(dc, &raw const centre, self.accent.0);
+            FrameRect(dc, &raw const whole, self.accent.0);
+
+            let color = GetPixel(self.original.dc, x, y);
+            let [red, green, blue, _] = color.to_le_bytes();
+            let text_left = left + side + PANEL_MARGIN;
+            let swatch = square(text_left, top + 28, 16);
+            SetDCBrushColor(dc, color);
+            FillRect(dc, &raw const swatch, GetStockObject(DC_BRUSH));
+            FrameRect(dc, &raw const swatch, self.accent.0);
+            SetTextColor(dc, 0x00F0E5D7);
+            for (offset, indent, line) in [
+                (
+                    4,
+                    0,
+                    format!(
+                        "X {}，Y {}",
+                        self.desktop_origin[0] + x,
+                        self.desktop_origin[1] + y
+                    ),
+                ),
+                (
+                    28,
+                    24,
+                    format!("#{red:02X}{green:02X}{blue:02X}（{red}, {green}, {blue}）"),
+                ),
+                (56, 0, "方向鍵移動 1 px，加 Shift 移動 10 px".into()),
+            ] {
+                let mut area = RECT {
+                    left: text_left + indent,
+                    top: top + offset,
+                    right: left + PANEL_WIDTH - 2 * PANEL_MARGIN,
+                    bottom: top + offset + 22,
+                };
+                DrawTextW(
+                    dc,
+                    wide(&line).as_ptr(),
+                    -1,
+                    &raw mut area,
+                    DT_LEFT | DT_SINGLELINE | DT_NOPREFIX,
+                );
+            }
+        }
+    }
+
     fn hint_rect(&self, hwnd: HWND) -> RECT {
         // SAFETY: monitor and coordinate APIs only fill their output structs. Anchor
         // the label to the same queued-event pointer used to draw the selection.
@@ -327,21 +502,25 @@ impl State {
                     bottom: origin.y + info.rcMonitor.bottom - info.rcMonitor.top,
                 };
             }
-            let width = 470.min(area.right - area.left);
-            let x = (self.selection.pointer[0] as i32 + 22)
-                .clamp(area.left, (area.right - width).max(area.left));
-            let y = (self.selection.pointer[1] as i32 + 28)
-                .clamp(area.top, (area.bottom - 68).max(area.top));
-            RECT {
-                left: x,
-                top: y,
-                right: x + width,
-                bottom: y + 68,
+            let (mut dpi, mut unused) = (0, 0);
+            if GetDpiForMonitor(monitor, MDT_EFFECTIVE_DPI, &mut dpi, &mut unused) < 0 {
+                dpi = 96;
             }
+            let magnifier = MAGNIFIER_CELL * dpi as i32 / 96 * MAGNIFIER_SPAN;
+            panel_rect(
+                self.selection.pixel(),
+                area,
+                PANEL_WIDTH,
+                PANEL_MARGIN + magnifier + PANEL_TEXT_HEIGHT,
+            )
         }
     }
 
-    fn invalidate_changes(&self, hwnd: HWND, old_crop: Option<CropRect>, old_label: RECT) {
+    fn invalidate_changes(
+        &self,
+        hwnd: HWND,
+        (old_pointer, old_crop, old_label): ([f32; 2], Option<CropRect>, RECT),
+    ) {
         let label = self.hint_rect(hwnd);
         // SAFETY: each damaged rectangle is in client pixels. Background erase stays
         // disabled; unchanged parts of the virtual desktop are no longer invalidated.
@@ -357,18 +536,32 @@ impl State {
                     InvalidateRect(hwnd, &raw const rect, 0);
                 }
             }
-            if old_crop != self.selection.crop
-                || (
-                    old_label.left,
-                    old_label.top,
-                    old_label.right,
-                    old_label.bottom,
-                ) != (label.left, label.top, label.right, label.bottom)
-            {
+            // The magnifier follows the pointer even where the panel cannot move further.
+            if old_crop != self.selection.crop || old_pointer != self.selection.pointer {
                 InvalidateRect(hwnd, &raw const old_label, 0);
                 InvalidateRect(hwnd, &raw const label, 0);
             }
         }
+    }
+}
+
+/// Places the information panel beside the pointer: below and to the right, or on the
+/// other side where the monitor ends, so that it never hides the pixels being selected.
+fn panel_rect(pointer: [i32; 2], monitor: RECT, width: i32, height: i32) -> RECT {
+    let place = |pointer: i32, gap: i32, size: i32, start: i32, end: i32| {
+        if pointer + gap + size <= end {
+            pointer + gap
+        } else {
+            (pointer - gap - size).max(start)
+        }
+    };
+    let left = place(pointer[0], 22, width, monitor.left, monitor.right);
+    let top = place(pointer[1], 28, height, monitor.top, monitor.bottom);
+    RECT {
+        left,
+        top,
+        right: left + width,
+        bottom: top + height,
     }
 }
 
@@ -414,30 +607,39 @@ unsafe extern "system" fn window_proc(
         match message {
             WM_PAINT => state.paint(hwnd),
             WM_LBUTTONDOWN => {
-                let previous = (state.selection.crop, state.hint_rect(hwnd));
+                let previous = state.shown(hwnd);
                 state.selection.begin(state.event_point(hwnd, lparam));
-                state.invalidate_changes(hwnd, previous.0, previous.1);
+                state.invalidate_changes(hwnd, previous);
                 SetCapture(hwnd);
             }
             WM_MOUSEMOVE => {
-                let previous = (state.selection.crop, state.hint_rect(hwnd));
+                let previous = state.shown(hwnd);
                 state.selection.update(state.event_point(hwnd, lparam));
-                state.invalidate_changes(hwnd, previous.0, previous.1);
+                state.invalidate_changes(hwnd, previous);
             }
             WM_LBUTTONUP => {
-                let previous = (state.selection.crop, state.hint_rect(hwnd));
+                let previous = state.shown(hwnd);
                 if let Some(crop) = state.selection.finish(state.event_point(hwnd, lparam)) {
                     state.result = Some(crop);
                     state.done = true;
                 }
-                state.invalidate_changes(hwnd, previous.0, previous.1);
+                state.invalidate_changes(hwnd, previous);
                 ReleaseCapture();
             }
-            WM_KEYDOWN if wparam == 0x1B => state.done = true,
-            WM_KEYDOWN if wparam == 0x0D && state.selection.fixed.is_some() => {
-                state.result = state.selection.crop;
-                state.done = true;
-            }
+            WM_KEYDOWN => match wparam as u16 {
+                VK_ESCAPE => state.done = true,
+                VK_RETURN
+                    if state.selection.fixed.is_some() || state.selection.snapped.is_some() =>
+                {
+                    state.result = state.selection.crop;
+                    state.done = true;
+                }
+                VK_LEFT => nudge_pointer(-1, 0),
+                VK_RIGHT => nudge_pointer(1, 0),
+                VK_UP => nudge_pointer(0, -1),
+                VK_DOWN => nudge_pointer(0, 1),
+                _ => {}
+            },
             WM_RBUTTONDOWN | WM_CLOSE | WM_DESTROY | WM_CANCELMODE | WM_DISPLAYCHANGE => {
                 state.done = true
             }
@@ -445,6 +647,22 @@ unsafe extern "system" fn window_proc(
             _ => return DefWindowProcW(hwnd, message, wparam, lparam),
         }
         0
+    }
+}
+
+/// Moves the real pointer, so the usual mouse messages update the selection.
+fn nudge_pointer(x: i32, y: i32) {
+    // SAFETY: POINT is an output struct; the other calls take plain values.
+    unsafe {
+        let step = if GetKeyState(i32::from(VK_SHIFT)) < 0 {
+            10
+        } else {
+            1
+        };
+        let mut point: POINT = zeroed();
+        if GetCursorPos(&raw mut point) != 0 {
+            SetCursorPos(point.x + x * step, point.y + y * step);
+        }
     }
 }
 
@@ -465,23 +683,30 @@ impl Drop for OwnedState {
     }
 }
 
+/// The visible part of `area` in screenshot pixels.
+fn crop_of(area: DesktopRect, bounds: DesktopRect) -> Option<CropRect> {
+    let area = bounds.intersection(area)?;
+    Some(CropRect {
+        x: (area.x - bounds.x) as u32,
+        y: (area.y - bounds.y) as u32,
+        width: area.width,
+        height: area.height,
+    })
+}
+
 /// Freeze the captured desktop and let the user select directly on its physical coordinates.
 /// Mouse release confirms; Esc, right-click, focus loss or display changes cancel.
 /// Takes ownership of the native capture and converts only the selected pixels to RGBA.
 pub fn select(
     capture: Bitmap,
     bounds: DesktopRect,
-    fixed: Option<[u32; 2]>,
-) -> Result<Option<RgbaImage>, String> {
-    Ok(select_area(capture, bounds, fixed)?.map(|(_, image)| image))
-}
-
-/// Like [`select`], but also returns the chosen area in desktop coordinates.
-pub fn select_area(
-    capture: Bitmap,
-    bounds: DesktopRect,
-    fixed: Option<[u32; 2]>,
-) -> Result<Option<(DesktopRect, RgbaImage)>, String> {
+    options: SelectOptions<'_>,
+) -> Result<Option<Selected>, String> {
+    let SelectOptions {
+        fixed,
+        windows,
+        stop,
+    } = options;
     static CLASS: OnceLock<Result<u16, String>> = OnceLock::new();
     // SAFETY: class has process lifetime, the window and message loop share one thread,
     // and the boxed state outlives every call into window_proc.
@@ -498,7 +723,13 @@ pub fn select_area(
             })
             .as_ref()
             .map_err(Clone::clone)?;
-        let state = Box::into_raw(Box::new(State::new(capture, fixed)?));
+        let mut state = State::new(capture, fixed)?;
+        state.desktop_origin = [bounds.x, bounds.y];
+        state.selection.targets = windows
+            .into_iter()
+            .filter_map(|(window, area)| Some((window, crop_of(area, bounds)?)))
+            .collect();
+        let state = Box::into_raw(Box::new(state));
         // Keep only a raw owning pointer while Win32 callbacks can mutate the state.
         // This avoids holding a Box's unique reference across reentrant window callbacks.
         let _state_owner = OwnedState(state);
@@ -538,10 +769,14 @@ pub fn select_area(
         SetFocus(hwnd);
         (*state).armed = true;
         UpdateWindow(hwnd);
+        if stop.is_some() {
+            // Wakes the blocking message loop below; destroyed together with the window.
+            SetTimer(hwnd, 1, STOP_CHECK_MS, None);
+        }
         let mut message: MSG = zeroed();
         loop {
             // window_proc mutates done through GWLP_USERDATA during DispatchMessageW.
-            if (*state).done {
+            if (*state).done || stop.is_some_and(|stop| stop()) {
                 break;
             }
             let result = GetMessageW(&raw mut message, hwnd, 0, 0);
@@ -567,7 +802,11 @@ pub fn select_area(
                 width: crop.width,
                 height: crop.height,
             };
-            (area, (*state).original.to_rgba(crop))
+            Selected {
+                area,
+                image: (*state).original.to_rgba(crop),
+                window: (*state).selection.window(),
+            }
         }))
     }
 }
@@ -702,6 +941,123 @@ mod tests {
         );
         selection.begin([100.0, 200.0]);
         assert_eq!(selection.finish([100.0, 200.0]), None);
+    }
+
+    /// A window at 100,100 (400 × 300) in front of a larger one at 0,0 (1000 × 800).
+    fn with_windows() -> Selection {
+        let bounds = DesktopRect {
+            x: -500,
+            y: 0,
+            width: 1920,
+            height: 1080,
+        };
+        let window = |x: i32, y: i32, width: u32, height: u32| {
+            let area = DesktopRect {
+                x,
+                y,
+                width,
+                height,
+            };
+            crop_of(area, bounds).unwrap()
+        };
+        let mut selection = Selection::new(1920, 1080, None);
+        selection.targets = vec![
+            (11, window(-400, 100, 400, 300)),
+            // Starts left of the desktop; only the visible part can be selected.
+            (22, window(-700, 0, 1200, 800)),
+        ];
+        selection
+    }
+
+    #[test]
+    fn clicking_selects_the_topmost_window_under_the_pointer() {
+        let mut selection = with_windows();
+        selection.update([150.0, 150.0]);
+        assert_eq!(selection.window(), Some(11));
+        selection.update([700.0, 500.0]);
+        assert_eq!(selection.window(), Some(22));
+        selection.begin([700.0, 500.0]);
+        // A hand tremor between press and release is still a click.
+        assert_eq!(
+            selection.finish([702.0, 501.0]),
+            Some(CropRect {
+                x: 0,
+                y: 0,
+                width: 1000,
+                height: 800
+            })
+        );
+        assert_eq!(selection.window(), Some(22));
+        // No window there: a click still does nothing.
+        selection.update([1500.0, 900.0]);
+        assert_eq!((selection.window(), selection.crop), (None, None));
+        selection.begin([1500.0, 900.0]);
+        assert_eq!(selection.finish([1500.0, 900.0]), None);
+    }
+
+    #[test]
+    fn dragging_over_a_window_selects_the_dragged_area_only() {
+        let mut selection = with_windows();
+        selection.begin([150.0, 150.0]);
+        selection.update([300.0, 250.0]);
+        assert_eq!(selection.window(), None);
+        // Returning to the start does not turn the drag back into a click.
+        selection.update([153.0, 153.0]);
+        assert_eq!(
+            selection.finish([153.0, 153.0]),
+            Some(CropRect {
+                x: 150,
+                y: 150,
+                width: 3,
+                height: 3
+            })
+        );
+        assert_eq!(selection.window(), None);
+    }
+
+    #[test]
+    fn panel_never_covers_the_pointer() {
+        let monitor = RECT {
+            left: -1920,
+            top: 0,
+            right: 0,
+            bottom: 1080,
+        };
+        for x in [-1920, -1000, -300, -1] {
+            for y in [0, 500, 900, 1079] {
+                let panel = panel_rect([x, y], monitor, 470, 215);
+                assert!(panel.left >= monitor.left && panel.right <= monitor.right);
+                assert!(panel.top >= monitor.top && panel.bottom <= monitor.bottom);
+                let covers_x = (panel.left..panel.right).contains(&x);
+                let covers_y = (panel.top..panel.bottom).contains(&y);
+                assert!(!(covers_x && covers_y), "covers {x},{y}");
+            }
+        }
+    }
+
+    #[test]
+    fn magnifier_centres_the_pixel_under_the_pointer_and_stays_inside_the_capture() {
+        let image = RgbaImage::from_fn(200, 160, |x, y| {
+            image::Rgba(match (x, y) {
+                (199, 0) => [250, 10, 20, 255],
+                _ => [100, 150, 200, 255],
+            })
+        });
+        let mut state = State::new(Bitmap::from_rgba(&image).unwrap(), None).unwrap();
+        state.selection.update([500.0, -5.0]); // clamped to the top-right pixel
+        assert_eq!(state.selection.pixel(), [199, 0]);
+        state.draw_magnifier(state.frame.dc, 0, 0, 150);
+        let cell = 150 / MAGNIFIER_SPAN;
+        let centre = MAGNIFIER_SPAN / 2 * cell + cell / 2;
+        assert_eq!(pixel(state.frame.dc, centre, centre), 0x00140AFA);
+        assert_eq!(
+            pixel(state.frame.dc, centre - 2 * cell, centre + 2 * cell),
+            0x00C89664
+        );
+        // Beyond the right and top edges there is nothing to magnify.
+        assert_eq!(pixel(state.frame.dc, centre + 2 * cell, centre), 0);
+        assert_eq!(pixel(state.frame.dc, centre, centre - 2 * cell), 0);
+        assert_eq!(pixel(state.original.dc, 199, 0), 0x00140AFA);
     }
 
     #[test]

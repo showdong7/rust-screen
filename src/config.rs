@@ -1,4 +1,8 @@
-use std::{fs, path::PathBuf};
+use std::{
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+};
 
 use serde::{Deserialize, Serialize};
 
@@ -8,6 +12,8 @@ pub enum CaptureMode {
     Region,
     Desktop,
     Window,
+    /// Scrolls the selected area and joins everything into one tall image.
+    Scroll,
 }
 
 impl CaptureMode {
@@ -15,6 +21,7 @@ impl CaptureMode {
         match self {
             Self::Region => "自訂範圍",
             Self::Desktop => "全螢幕",
+            Self::Scroll => "捲動長截圖",
             Self::Window => "作用中視窗",
         }
     }
@@ -29,6 +36,8 @@ pub struct Settings {
     pub crop_width: u32,
     pub crop_height: u32,
     pub fixed_size: bool,
+    /// Leave out other windows that cover a captured window.
+    pub uncovered_windows: bool,
     pub output_dir: PathBuf,
     pub auto_copy: bool,
     /// Open each capture for editing first. Nothing is written to disk or the
@@ -41,7 +50,11 @@ pub struct Settings {
     pub annotation_filled: bool,
     /// Mosaic cell size and blur radius, in original image pixels.
     pub annotation_strength: f32,
+    pub annotation_marker_color: [u8; 4],
+    pub annotation_marker_width: f32,
     pub watermark: Watermark,
+    /// Tag of the text recognition language, such as `en-US`; empty follows Windows.
+    pub ocr_language: String,
     /// Size and format of saved and copied images.
     pub export: ExportOptions,
 }
@@ -230,6 +243,7 @@ impl Default for Settings {
             crop_width: 800,
             crop_height: 600,
             fixed_size: false,
+            uncovered_windows: true,
             output_dir,
             auto_copy: true,
             edit_before_save: false,
@@ -239,7 +253,10 @@ impl Default for Settings {
             annotation_font_size: 32.0,
             annotation_filled: false,
             annotation_strength: 12.0,
+            annotation_marker_color: [255, 221, 0, 255],
+            annotation_marker_width: 24.0,
             watermark: Watermark::default(),
+            ocr_language: String::new(),
             export: ExportOptions::default(),
         }
     }
@@ -289,8 +306,59 @@ pub fn load() -> Result<Settings, String> {
     } else {
         32.0
     };
+    settings.annotation_marker_width = if settings.annotation_marker_width.is_finite() {
+        settings.annotation_marker_width.clamp(4.0, 100.0)
+    } else {
+        24.0
+    };
     settings.export = settings.export.sanitized();
     Ok(settings)
+}
+
+/// Copies the settings file to `settings.json.bak` beside it. Call this after `load`
+/// fails and before `save`, which would replace the user's file with defaults.
+/// Returns the backup's path, or `None` when there is no settings file to protect.
+pub fn back_up() -> Result<Option<PathBuf>, String> {
+    back_up_file(&settings_path())
+}
+
+/// An earlier backup with different content is kept: the next free name
+/// (`settings.json.2.bak`, …) is used instead.
+fn back_up_file(path: &Path) -> Result<Option<PathBuf>, String> {
+    let failed = |error: std::io::Error| format!("備份設定檔失敗：{error}");
+    let bytes = match fs::read(path) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(error) => return Err(failed(error)),
+    };
+    for number in 1..100 {
+        let backup = path.with_extension(if number == 1 {
+            "json.bak".to_owned()
+        } else {
+            format!("json.{number}.bak")
+        });
+        let mut file = match OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&backup)
+        {
+            Ok(file) => file,
+            Err(error) if error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if fs::read(&backup).is_ok_and(|existing| existing == bytes) {
+                    return Ok(Some(backup));
+                }
+                continue;
+            }
+            Err(error) => return Err(failed(error)),
+        };
+        if let Err(error) = file.write_all(&bytes).and_then(|()| file.sync_all()) {
+            drop(file);
+            let _ = fs::remove_file(&backup);
+            return Err(failed(error));
+        }
+        return Ok(Some(backup));
+    }
+    Err("備份設定檔失敗：設定資料夾中的 .bak 檔案過多".into())
 }
 
 pub fn save(settings: &Settings) -> Result<(), String> {
@@ -394,6 +462,35 @@ mod tests {
             ..Default::default()
         };
         assert_eq!(nan.sanitized().opacity, Watermark::default().opacity);
+    }
+
+    #[test]
+    fn backups_keep_the_unreadable_file_and_never_replace_a_different_one() {
+        let directory = std::env::temp_dir().join(format!(
+            "rust-screen-config-test-{}-{}",
+            std::process::id(),
+            chrono::Utc::now().timestamp_nanos_opt().unwrap()
+        ));
+        fs::create_dir(&directory).unwrap();
+        let path = directory.join("settings.json");
+        assert_eq!(back_up_file(&path), Ok(None), "nothing to protect yet");
+
+        // One unknown value makes the whole file unreadable.
+        let first = r#"{"shortcut":"Alt+F9","export":{"format":"webp"}}"#;
+        assert!(serde_json::from_str::<Settings>(first).is_err());
+        fs::write(&path, first).unwrap();
+        let backup = back_up_file(&path).unwrap().unwrap();
+        assert_eq!(backup, directory.join("settings.json.bak"));
+        assert_eq!(fs::read_to_string(&backup).unwrap(), first);
+        // Starting again with the same file does not pile up copies.
+        assert_eq!(back_up_file(&path), Ok(Some(backup.clone())));
+
+        fs::write(&path, "{ broken again").unwrap();
+        let second = back_up_file(&path).unwrap().unwrap();
+        assert_eq!(second, directory.join("settings.json.2.bak"));
+        assert_eq!(fs::read_to_string(&second).unwrap(), "{ broken again");
+        assert_eq!(fs::read_to_string(&backup).unwrap(), first);
+        fs::remove_dir_all(directory).unwrap();
     }
 
     #[test]

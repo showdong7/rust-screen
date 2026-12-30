@@ -185,6 +185,18 @@ fn protocol_round_trip_and_errors_over_stdio() {
     assert!(text(&result, 0).contains("missing field"));
     let result = server.call("capture_window", json!({ "method": "magic" }));
     assert_eq!(result["isError"], true);
+    let result = server.call(
+        "capture_screen",
+        json!({ "save": true, "save_dir": r"\\attacker.invalid\share" }),
+    );
+    assert_eq!(result["isError"], true);
+    assert!(text(&result, 0).contains("save_dir must be inside"));
+
+    // Cancelling an unknown or finished request is ignored.
+    server.send_raw(
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":1}}"#,
+    );
+    assert_eq!(server.request("ping", json!({}))["result"], json!({}));
 
     assert_eq!(
         server.close(),
@@ -255,6 +267,45 @@ fn captures_screen_region_and_windows_over_stdio() {
     assert_eq!(server.close(), Some(0));
 }
 
+#[test]
+#[ignore = "requires an unlocked Windows desktop; briefly dims the screen"]
+fn cancelling_select_region_closes_the_overlay_without_a_reply() {
+    assert!(!overlay_visible(), "no selection is already open");
+    let mut server = Server::start(false);
+    server.send_raw(
+        r#"{"jsonrpc":"2.0","id":"pick","method":"tools/call","params":{"name":"select_region"}}"#,
+    );
+    assert!(
+        wait_until(Duration::from_secs(5), overlay_visible),
+        "the selection overlay opens"
+    );
+    server.send_raw(
+        r#"{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":"pick"}}"#,
+    );
+    assert!(
+        wait_until(Duration::from_secs(2), || !overlay_visible()),
+        "the overlay closes when the client cancels"
+    );
+    // The next message is the ping's reply: the cancelled request got none.
+    thread::sleep(Duration::from_millis(300));
+    assert_eq!(server.request("ping", json!({}))["result"], json!({}));
+    assert_eq!(server.close(), Some(0));
+}
+
+fn overlay_visible() -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging::{FindWindowW, IsWindowVisible};
+    let class: Vec<u16> = "RustScreenSelectionOverlay"
+        .encode_utf16()
+        .chain(Some(0))
+        .collect();
+    // SAFETY: the class name is NUL-terminated and outlives the call; IsWindowVisible
+    // validates the borrowed HWND.
+    unsafe {
+        let hwnd = FindWindowW(class.as_ptr(), std::ptr::null());
+        !hwnd.is_null() && IsWindowVisible(hwnd) != 0
+    }
+}
+
 /// Win32 view of the capture indicator, as another process sees it.
 mod indicator {
     use std::ptr::null;
@@ -278,7 +329,7 @@ mod indicator {
     }
 
     fn find() -> HWND {
-        let class: Vec<u16> = "RustScreenMcpCaptureIndicator"
+        let class: Vec<u16> = "RustScreenCaptureIndicator"
             .encode_utf16()
             .chain(Some(0))
             .collect();

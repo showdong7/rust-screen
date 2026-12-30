@@ -8,5 +8,7 @@ pub mod config;
 pub mod enumerate;
 pub mod export;
 pub mod geometry;
+pub mod indicator;
 pub mod platform;
+pub mod scroll;
 pub mod selector;

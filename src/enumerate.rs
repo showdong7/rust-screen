@@ -18,9 +18,10 @@ use windows_sys::Win32::{
     UI::{
         HiDpi::{GetDpiForMonitor, MDT_EFFECTIVE_DPI},
         WindowsAndMessaging::{
-            EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetWindowLongW, GetWindowRect,
-            GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-            IsWindowVisible, WS_EX_TOOLWINDOW,
+            EnumWindows, GWL_EXSTYLE, GetForegroundWindow, GetLayeredWindowAttributes,
+            GetShellWindow, GetWindowLongW, GetWindowRect, GetWindowTextLengthW, GetWindowTextW,
+            GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, LWA_ALPHA,
+            WS_EX_LAYERED, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
         },
     },
 };
@@ -214,10 +215,8 @@ fn process_name(process_id: u32) -> Option<String> {
     }
 }
 
-/// Visible, titled top-level windows in Z order (topmost first), as a user would see
-/// them in Alt+Tab: tool windows and cloaked windows (other virtual desktops,
-/// suspended UWP apps) are skipped.
-pub fn windows() -> Vec<Window> {
+/// Every top-level window in Z order, topmost first.
+fn top_level() -> Vec<HWND> {
     unsafe extern "system" fn collect(hwnd: HWND, data: LPARAM) -> i32 {
         // SAFETY: `data` is the Vec passed to EnumWindows below, alive for the call.
         let handles = unsafe { &mut *(data as *mut Vec<HWND>) };
@@ -228,9 +227,85 @@ pub fn windows() -> Vec<Window> {
     let mut handles: Vec<HWND> = Vec::new();
     // SAFETY: the callback only runs during this call and receives a pointer to `handles`.
     unsafe { EnumWindows(Some(collect), (&raw mut handles) as LPARAM) };
+    handles
+}
+
+/// Hidden by DWM: on another virtual desktop, or a suspended UWP app.
+fn is_cloaked(hwnd: HWND) -> bool {
+    let mut cloaked = 0u32;
+    // SAFETY: DWM validates the borrowed HWND; the output is a local of the given size.
+    let result = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_CLOAKED as u32,
+            (&raw mut cloaked).cast(),
+            size_of::<u32>() as u32,
+        )
+    };
+    result >= 0 && cloaked != 0
+}
+
+/// Mouse clicks go through it, or it is fully transparent: overlays of other programs
+/// that a user does not see as a window.
+fn is_see_through(hwnd: HWND) -> bool {
+    // SAFETY: every call validates the borrowed HWND; the outputs are locals.
+    unsafe {
+        let style = GetWindowLongW(hwnd, GWL_EXSTYLE) as u32;
+        let (mut alpha, mut flags) = (255, 0);
+        style & WS_EX_TRANSPARENT != 0
+            || (style & WS_EX_LAYERED != 0
+                && GetLayeredWindowAttributes(hwnd, null_mut(), &mut alpha, &mut flags) != 0
+                && flags & LWA_ALPHA != 0
+                && alpha == 0)
+    }
+}
+
+/// The windows a user can point at to capture one, topmost first, with their visible
+/// frames. The desktop itself is left out.
+pub fn selectable_windows() -> Vec<(usize, DesktopRect)> {
+    // SAFETY: returns a borrowed handle or null.
+    let desktop = unsafe { GetShellWindow() } as usize;
+    windows()
+        .into_iter()
+        .filter(|window| window.handle != desktop && !is_see_through(window.handle as HWND))
+        .filter_map(|window| Some((window.handle, window.bounds?)))
+        .collect()
+}
+
+/// Whether a window of another program is in front of any part of `frame`, the visible
+/// frame of `handle`. Its own menus and dialogs do not count.
+pub fn is_covered(handle: usize, frame: DesktopRect) -> bool {
+    let process = |hwnd: HWND| {
+        let mut id = 0;
+        // SAFETY: the call validates the borrowed HWND; the output is a local.
+        unsafe { GetWindowThreadProcessId(hwnd, &mut id) };
+        id
+    };
+    let owner = process(handle as HWND);
+    top_level()
+        .into_iter()
+        .take_while(|hwnd| *hwnd as usize != handle)
+        .any(|hwnd| {
+            // SAFETY: both calls validate the borrowed HWND.
+            let shown = unsafe { IsWindowVisible(hwnd) != 0 && IsIconic(hwnd) == 0 };
+            shown
+                && process(hwnd) != owner
+                && !is_cloaked(hwnd)
+                && !is_see_through(hwnd)
+                && frame_bounds(hwnd as usize)
+                    .and_then(|other| other.intersection(frame))
+                    // Neighbouring windows may share a border.
+                    .is_some_and(|shared| shared.width > 2 && shared.height > 2)
+        })
+}
+
+/// Visible, titled top-level windows in Z order (topmost first), as a user would see
+/// them in Alt+Tab: tool windows and cloaked windows (other virtual desktops,
+/// suspended UWP apps) are skipped.
+pub fn windows() -> Vec<Window> {
     // SAFETY: returns a borrowed handle or null.
     let foreground = unsafe { GetForegroundWindow() };
-    handles
+    top_level()
         .into_iter()
         .filter_map(|hwnd| {
             // SAFETY: every call validates the borrowed HWND, which may close concurrently.
@@ -240,15 +315,7 @@ pub fn windows() -> Vec<Window> {
                 {
                     return None;
                 }
-                let mut cloaked = 0u32;
-                if DwmGetWindowAttribute(
-                    hwnd,
-                    DWMWA_CLOAKED as u32,
-                    (&raw mut cloaked).cast(),
-                    size_of::<u32>() as u32,
-                ) >= 0
-                    && cloaked != 0
-                {
+                if is_cloaked(hwnd) {
                     return None;
                 }
                 let title = window_title(hwnd);

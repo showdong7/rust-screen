@@ -70,6 +70,8 @@ fn layout(item: &Annotation, font: &FontArc) -> (Vec<Glyph>, Vec2) {
 pub fn bounds(item: &Annotation, font: &FontArc) -> Rect {
     if item.tool == Tool::Text {
         Rect::from_min_size(item.start, layout(item, font).1)
+    } else if item.tool == Tool::Step {
+        Rect::from_min_size(item.start, Vec2::splat(item.step_size()))
     } else {
         let mut rect = Rect::from_two_pos(item.start, item.end);
         for path in item.paths() {
@@ -82,7 +84,7 @@ pub fn bounds(item: &Annotation, font: &FontArc) -> Rect {
         {
             rect
         } else {
-            rect.expand(item.style.width * 0.5)
+            rect.expand(item.stroke_width() * 0.5)
         }
     }
 }
@@ -179,52 +181,17 @@ pub fn overlay_premultiplied<'a>(
         {
             continue;
         }
-        let rgba = item.style.color.to_srgba_unmultiplied();
+        let rgba = item.rgba();
         if item.tool == Tool::Text {
-            let (glyphs, _) = layout(item, font);
-            for mut glyph in glyphs {
-                glyph.position.x = (item.start.x + glyph.position.x - view.x as f32) * sx;
-                glyph.position.y = (item.start.y + glyph.position.y - view.y as f32) * sy;
-                glyph.scale = PxScale {
-                    x: item.style.font_size * sx,
-                    y: item.style.font_size * sy,
-                };
-                if let Some(outline) = font.outline_glyph(glyph) {
-                    let b = outline.px_bounds();
-                    // Avoid rasterizing enormous off-screen glyphs.
-                    if b.max.x < 0.0
-                        || b.max.y < 0.0
-                        || b.min.x >= width as f32
-                        || b.min.y >= height as f32
-                    {
-                        continue;
-                    }
-                    outline.draw(|x, y, coverage| {
-                        let x = b.min.x as i64 + i64::from(x);
-                        let y = b.min.y as i64 + i64::from(y);
-                        if x < 0 || y < 0 || x >= i64::from(width) || y >= i64::from(height) {
-                            return;
-                        }
-                        let offset = (y as usize * width as usize + x as usize) * 4;
-                        let pixel = &mut pixmap.data_mut()[offset..offset + 4];
-                        let alpha = (coverage * f32::from(rgba[3])).round() as u32;
-                        for channel in 0..3 {
-                            pixel[channel] = ((u32::from(rgba[channel]) * alpha
-                                + u32::from(pixel[channel]) * (255 - alpha)
-                                + 127)
-                                / 255) as u8;
-                        }
-                        pixel[3] =
-                            (alpha + (u32::from(pixel[3]) * (255 - alpha) + 127) / 255) as u8;
-                    });
-                }
-            }
+            draw_text(&mut pixmap, item, font, rgba, view, [sx, sy]);
+        } else if item.tool == Tool::Step {
+            draw_step(&mut pixmap, item, font, rgba, view, [sx, sy], transform);
         } else {
             let mut paint = Paint::default();
             paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
             paint.anti_alias = true;
             let stroke = Stroke {
-                width: item.style.width,
+                width: item.stroke_width(),
                 line_cap: LineCap::Round,
                 line_join: LineJoin::Round,
                 ..Stroke::default()
@@ -253,6 +220,105 @@ pub fn overlay_premultiplied<'a>(
         }
     }
     Ok(pixmap)
+}
+
+fn draw_text(
+    pixmap: &mut Pixmap,
+    item: &Annotation,
+    font: &FontArc,
+    rgba: [u8; 4],
+    view: CropRect,
+    [sx, sy]: [f32; 2],
+) {
+    let (width, height) = (pixmap.width(), pixmap.height());
+    let (glyphs, _) = layout(item, font);
+    for mut glyph in glyphs {
+        glyph.position.x = (item.start.x + glyph.position.x - view.x as f32) * sx;
+        glyph.position.y = (item.start.y + glyph.position.y - view.y as f32) * sy;
+        glyph.scale = PxScale {
+            x: item.style.font_size * sx,
+            y: item.style.font_size * sy,
+        };
+        let Some(outline) = font.outline_glyph(glyph) else {
+            continue;
+        };
+        let b = outline.px_bounds();
+        // Avoid rasterizing enormous off-screen glyphs.
+        if b.max.x < 0.0 || b.max.y < 0.0 || b.min.x >= width as f32 || b.min.y >= height as f32 {
+            continue;
+        }
+        outline.draw(|x, y, coverage| {
+            let x = b.min.x as i64 + i64::from(x);
+            let y = b.min.y as i64 + i64::from(y);
+            if x < 0 || y < 0 || x >= i64::from(width) || y >= i64::from(height) {
+                return;
+            }
+            let offset = (y as usize * width as usize + x as usize) * 4;
+            let pixel = &mut pixmap.data_mut()[offset..offset + 4];
+            let alpha = (coverage * f32::from(rgba[3])).round() as u32;
+            for channel in 0..3 {
+                pixel[channel] = ((u32::from(rgba[channel]) * alpha
+                    + u32::from(pixel[channel]) * (255 - alpha)
+                    + 127)
+                    / 255) as u8;
+            }
+            pixel[3] = (alpha + (u32::from(pixel[3]) * (255 - alpha) + 127) / 255) as u8;
+        });
+    }
+}
+
+/// A filled circle with a thin outline and the number in its centre, both in whichever
+/// of white and black stands out from the fill.
+fn draw_step(
+    pixmap: &mut Pixmap,
+    item: &Annotation,
+    font: &FontArc,
+    rgba: [u8; 4],
+    view: CropRect,
+    scale: [f32; 2],
+    transform: Transform,
+) {
+    let size = item.step_size();
+    let centre = item.start + Vec2::splat(size * 0.5);
+    let luminance =
+        0.299 * f32::from(rgba[0]) + 0.587 * f32::from(rgba[1]) + 0.114 * f32::from(rgba[2]);
+    let contrast = if luminance > 160.0 {
+        [25, 25, 25]
+    } else {
+        [255; 3]
+    };
+    let contrast = [contrast[0], contrast[1], contrast[2], rgba[3]];
+    let outline = size * 0.05;
+    if let Some(circle) = PathBuilder::from_circle(centre.x, centre.y, (size - outline) * 0.5) {
+        let mut paint = Paint::default();
+        paint.set_color_rgba8(rgba[0], rgba[1], rgba[2], rgba[3]);
+        pixmap.fill_path(&circle, &paint, FillRule::Winding, transform, None);
+        paint.set_color_rgba8(contrast[0], contrast[1], contrast[2], contrast[3]);
+        let stroke = Stroke {
+            width: outline,
+            ..Stroke::default()
+        };
+        pixmap.stroke_path(&circle, &paint, &stroke, transform, None);
+    }
+    let mut number = item.clone();
+    number.tool = Tool::Text;
+    number.style.font_size *= match number.text.len() {
+        0 | 1 => 1.0,
+        2 => 0.85,
+        _ => 0.65,
+    };
+    // Digits are centred by their own height, not by the line height, which leaves room
+    // for descenders.
+    let digit = font.outline(font.glyph_id('0')).map_or(0.0, |outline| {
+        (outline.bounds.min.y + outline.bounds.max.y) * 0.5
+    });
+    let scaled = font.as_scaled(number.style.font_size);
+    let baseline = centre.y + (digit * scaled.v_scale_factor()).abs();
+    number.start = Pos2::new(
+        centre.x - layout(&number, font).1.x * 0.5,
+        baseline - scaled.ascent(),
+    );
+    draw_text(pixmap, &number, font, contrast, view, scale);
 }
 
 /// Target pixels along one axis whose centres fall inside `[min, max)` of the original.
@@ -532,6 +598,7 @@ mod tests {
                     font_size: 24.0,
                     filled: false,
                     strength: 12.0,
+                    ..Style::default()
                 },
             );
             item.end = Pos2::new(170.0, 120.0);
@@ -588,6 +655,79 @@ mod tests {
     }
 
     #[test]
+    fn highlighter_tints_evenly_and_keeps_text_readable() {
+        let font = load_font();
+        // Black "text" on white, crossed twice by the same stroke.
+        let image = RgbaImage::from_fn(200, 60, |x, _| {
+            image::Rgba(if (90..100).contains(&x) {
+                [0, 0, 0, 255]
+            } else {
+                [255; 4]
+            })
+        });
+        let full = CropRect {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 60,
+        };
+        let bounds = Rect::from_min_max(Pos2::ZERO, Pos2::new(200.0, 60.0));
+        let mut item = Annotation::new(Tool::Highlighter, Pos2::new(20.0, 30.0), Style::default());
+        item.set_end(Pos2::new(180.0, 30.0), false, bounds);
+        item.set_end(Pos2::new(40.0, 32.0), false, bounds);
+        let output = compose(&image, &[item], &font, full).unwrap();
+        let paper = output.get_pixel(60, 30).0;
+        assert_eq!(paper, output.get_pixel(150, 30).0);
+        assert!(
+            paper[0] == 255 && paper[1] > 235 && paper[2] < 170,
+            "{paper:?}"
+        );
+        let ink = output.get_pixel(95, 30).0;
+        assert!(ink[0] < 110 && ink[2] == 0, "{ink:?}");
+        assert_eq!(output.get_pixel(60, 5).0, [255; 4]);
+    }
+
+    #[test]
+    fn step_number_is_centred_and_contrasts_with_the_circle() {
+        let font = load_font();
+        let image = RgbaImage::from_pixel(200, 200, image::Rgba([128, 128, 128, 255]));
+        let full = CropRect {
+            x: 0,
+            y: 0,
+            width: 200,
+            height: 200,
+        };
+        for (color, digit) in [(Color32::from_rgb(235, 55, 55), 255), (Color32::YELLOW, 25)] {
+            for text in ["1", "8", "12", "108"] {
+                let style = Style {
+                    color,
+                    font_size: 80.0,
+                    ..Style::default()
+                };
+                let mut item = Annotation::new(Tool::Step, Pos2::new(100.0, 100.0), style);
+                item.text = text.into();
+                let output = compose(&image, &[item], &font, full).unwrap();
+                // Digit pixels within the circle, inside its outline.
+                let mut area = Rect::NOTHING;
+                for (x, y, pixel) in output.enumerate_pixels() {
+                    let point = Pos2::new(x as f32 + 0.5, y as f32 + 0.5);
+                    if point.distance(Pos2::new(100.0, 100.0)) < 57.0
+                        && pixel.0[..3].iter().all(|value| value.abs_diff(digit) < 12)
+                    {
+                        area.extend_with(point);
+                    }
+                }
+                let offset = area.center() - Pos2::new(100.0, 100.0);
+                assert!(
+                    area.width() > 5.0 && area.width() < 100.0,
+                    "{text}: {area:?}"
+                );
+                assert!(offset.length() < 5.0, "{text} is off centre by {offset:?}");
+            }
+        }
+    }
+
+    #[test]
     fn unannotated_full_view_borrows_and_premultiplied_preview_matches_export() {
         let font = load_font();
         let image = RgbaImage::from_pixel(64, 48, image::Rgba([1, 2, 3, 255]));
@@ -610,6 +750,7 @@ mod tests {
                 font_size: 24.0,
                 filled: false,
                 strength: 12.0,
+                ..Style::default()
             },
         );
         item.end = Pos2::new(60.0, 40.0);
@@ -644,6 +785,7 @@ mod tests {
                 font_size: 32.0,
                 filled: false,
                 strength: 12.0,
+                ..Style::default()
             },
         );
         item.text = "標註\n測試".into();
@@ -700,6 +842,7 @@ mod tests {
                     font_size: 32.0,
                     filled: false,
                     strength: 12.0,
+                    ..Style::default()
                 },
             );
             item.end = Pos2::new(180.0, 140.0);
@@ -745,6 +888,7 @@ mod tests {
                 font_size: 40.0,
                 filled: false,
                 strength: 12.0,
+                ..Style::default()
             },
         );
         text.text = "標註 Alpha".into();
@@ -782,6 +926,7 @@ mod tests {
                 font_size: 32.0,
                 filled: false,
                 strength,
+                ..Style::default()
             },
         );
         item.end = end;
@@ -875,6 +1020,7 @@ mod tests {
                 font_size: 32.0,
                 filled: false,
                 strength: 12.0,
+                ..Style::default()
             },
         );
         line.end = Pos2::new(190.0, 50.0);

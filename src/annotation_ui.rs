@@ -2,14 +2,36 @@ use ab_glyph::FontArc;
 use eframe::egui::{self, Color32, Pos2, Rect, Sense, Stroke, Vec2};
 
 use crate::{
-    annotation::{Annotation, Editor, ResizeDrag, STRENGTH_RANGE, TextEdit, Tool},
+    annotation::{
+        Annotation, Editor, MARKER_WIDTH_RANGE, ResizeDrag, STRENGTH_RANGE, TextEdit, Tool,
+    },
     annotation_render,
     annotation_resize::{self, Handle},
     geometry::CropRect,
 };
 
+const COLORS: [Color32; 6] = [
+    Color32::from_rgb(235, 55, 55),
+    Color32::from_rgb(255, 190, 30),
+    Color32::from_rgb(40, 190, 90),
+    Color32::from_rgb(45, 130, 245),
+    Color32::WHITE,
+    Color32::BLACK,
+];
+/// Highlighter colours: light enough that dark text shows through.
+const MARKER_COLORS: [Color32; 5] = [
+    Color32::from_rgb(255, 221, 0),
+    Color32::from_rgb(120, 230, 90),
+    Color32::from_rgb(80, 200, 255),
+    Color32::from_rgb(255, 130, 180),
+    Color32::from_rgb(255, 165, 60),
+];
+
 pub fn toolbar(ui: &mut egui::Ui, editor: &mut Editor) {
     ui.horizontal_wrapped(|ui| {
+        // Narrower than elsewhere, so that everything fits on one line in the default window.
+        ui.spacing_mut().button_padding.x = 7.0;
+        ui.spacing_mut().item_spacing.x = 6.0;
         for (tool, label) in Tool::ALL {
             if ui.selectable_label(editor.tool == tool, label).clicked() {
                 editor.finish_text();
@@ -82,55 +104,66 @@ pub fn toolbar(ui: &mut egui::Ui, editor: &mut Editor) {
                     .selectable_value(&mut editor.style.filled, true, "實心")
                     .changed();
             }
+            let marker = shape_tool == Tool::Highlighter;
+            let (current, presets) = if marker {
+                (&mut editor.style.marker_color, &MARKER_COLORS[..])
+            } else {
+                (&mut editor.style.color, &COLORS[..])
+            };
             ui.label("顏色");
-            changed |= ui
-                .color_edit_button_srgba(&mut editor.style.color)
-                .changed();
-            for color in [
-                Color32::from_rgb(235, 55, 55),
-                Color32::from_rgb(255, 190, 30),
-                Color32::from_rgb(40, 190, 90),
-                Color32::from_rgb(45, 130, 245),
-                Color32::WHITE,
-                Color32::BLACK,
-            ] {
+            changed |= ui.color_edit_button_srgba(current).changed();
+            for &color in presets {
                 let (rect, response) = ui.allocate_exact_size(Vec2::splat(20.0), Sense::click());
                 ui.painter().rect_filled(rect.shrink(2.0), 3.0, color);
                 ui.painter().rect_stroke(
                     rect.shrink(1.0),
                     3.0,
                     Stroke::new(
-                        if editor.style.color == color {
-                            2.0_f32
-                        } else {
-                            1.0_f32
-                        },
+                        if *current == color { 2.0_f32 } else { 1.0_f32 },
                         ui.visuals().text_color(),
                     ),
                     egui::StrokeKind::Inside,
                 );
                 if response.clicked() {
-                    editor.style.color = color;
+                    *current = color;
                     changed = true;
                 }
             }
-            ui.label("線寬");
-            changed |= ui
-                .add_enabled(
-                    !(matches!(shape_tool, Tool::Rectangle | Tool::Ellipse) && editor.style.filled),
-                    egui::DragValue::new(&mut editor.style.width)
-                        .range(1.0..=40.0)
-                        .suffix(" px"),
-                )
-                .changed();
-            ui.label("字級");
-            changed |= ui
-                .add(
-                    egui::DragValue::new(&mut editor.style.font_size)
-                        .range(8.0..=200.0)
-                        .suffix(" px"),
-                )
-                .changed();
+            if marker {
+                ui.label("筆寬");
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut editor.style.marker_width)
+                            .range(MARKER_WIDTH_RANGE)
+                            .suffix(" px"),
+                    )
+                    .changed();
+            } else if shape_tool != Tool::Step {
+                ui.label("線寬");
+                changed |= ui
+                    .add_enabled(
+                        !(matches!(shape_tool, Tool::Rectangle | Tool::Ellipse)
+                            && editor.style.filled),
+                        egui::DragValue::new(&mut editor.style.width)
+                            .range(1.0..=40.0)
+                            .suffix(" px"),
+                    )
+                    .changed();
+            }
+            if !shape_tool.is_freehand() {
+                ui.label(if shape_tool == Tool::Step {
+                    "大小"
+                } else {
+                    "字級"
+                });
+                changed |= ui
+                    .add(
+                        egui::DragValue::new(&mut editor.style.font_size)
+                            .range(8.0..=200.0)
+                            .suffix(" px"),
+                    )
+                    .changed();
+            }
         }
         if changed {
             // Only editor.style has changed so far; snapshot the document before applying
@@ -145,7 +178,7 @@ pub fn toolbar(ui: &mut egui::Ui, editor: &mut Editor) {
             editor.repaint();
         }
     });
-    ui.label(egui::RichText::new("選取後拖曳控制點調整大小；拖曳物件移動，雙擊文字編輯。Shift：繪製正方形／正圓，縮放角點保持比例。Esc 取消拖曳。").small());
+    ui.label(egui::RichText::new("選取後拖曳控制點調整大小；拖曳物件移動，雙擊文字編輯。Shift：繪製正方形／正圓、筆畫拉成直線，縮放角點保持比例。Esc 取消拖曳。").small());
 }
 
 fn begin_text(editor: &mut Editor) {
@@ -255,6 +288,8 @@ pub fn interact(
                     });
                 }
                 editor.repaint();
+            } else if editor.tool == Tool::Step {
+                editor.add(editor.start_item(position));
             }
         }
         if response.drag_started() {
@@ -284,7 +319,7 @@ pub fn interact(
                 }
             } else if editor.tool != Tool::Text {
                 editor.selected = None;
-                editor.draft = Some(Annotation::new(editor.tool, position, editor.style));
+                editor.draft = Some(editor.start_item(position));
             }
         }
         if (response.dragged() || response.drag_stopped())
@@ -292,7 +327,19 @@ pub fn interact(
         {
             let position = to_image(position);
             if let Some(draft) = &mut editor.draft {
-                draft.set_end(position, ui.input(|i| i.modifiers.shift), bounds);
+                let shift = ui.input(|i| i.modifiers.shift);
+                if draft.tool.is_freehand() && !response.drag_started() {
+                    // The mouse reports more often than frames are drawn; keep every
+                    // position so that fast strokes stay smooth.
+                    ui.input(|i| {
+                        for event in &i.events {
+                            if let egui::Event::PointerMoved(position) = event {
+                                draft.set_end(to_image(*position), shift, bounds);
+                            }
+                        }
+                    });
+                }
+                draft.set_end(position, shift, bounds);
                 editor.repaint();
             }
             if let Some((origin, before)) = &editor.moving
@@ -329,18 +376,8 @@ pub fn interact(
         }
         if response.drag_stopped() {
             if let Some(draft) = editor.draft.take() {
-                if draft.start.distance(draft.end) * scale >= 3.0
-                    && (!draft.tool.is_area()
-                        || (draft.end.x - draft.start.x)
-                            .abs()
-                            .min((draft.end.y - draft.start.y).abs())
-                            * scale
-                            >= 1.0)
-                {
-                    let before = editor.document.clone();
-                    editor.selected = Some(editor.document.items.len());
-                    editor.document.items.push(draft);
-                    editor.commit(before);
+                if draft.is_drawn(scale, 3.0) {
+                    editor.add(draft);
                 }
                 editor.repaint();
             }
@@ -399,7 +436,7 @@ pub fn interact(
 }
 
 fn resize_bounds(item: &Annotation, font: &FontArc) -> Rect {
-    if item.tool == Tool::Text {
+    if item.tool.is_text_sized() {
         annotation_render::bounds(item, font)
     } else {
         Rect::from_two_pos(item.start, item.end)
@@ -620,6 +657,7 @@ mod tests {
                     font_size: 32.0,
                     filled: false,
                     strength: 12.0,
+                    ..Style::default()
                 },
             );
             editor.tool = tool;
@@ -666,6 +704,72 @@ mod tests {
     }
 
     #[test]
+    fn freehand_tools_record_every_pointer_position_and_clicks_place_steps() {
+        let font = annotation_render::load_font();
+        let ctx = egui::Context::default();
+        let mut editor = Editor::new(1200, 800, Style::default());
+        editor.tool = Tool::Pen;
+        let moved = |x: f32, y: f32| egui::Event::PointerMoved(Pos2::new(x, y));
+        let start = Pos2::new(60.0, 80.0);
+        frame(&ctx, &mut editor, &font, vec![]);
+        frame(
+            &ctx,
+            &mut editor,
+            &font,
+            vec![egui::Event::PointerMoved(start), button(start, true)],
+        );
+        frame(&ctx, &mut editor, &font, vec![moved(80.0, 90.0)]);
+        frame(
+            &ctx,
+            &mut editor,
+            &font,
+            vec![moved(100.0, 70.0), moved(120.0, 110.0), moved(140.0, 80.0)],
+        );
+        frame(
+            &ctx,
+            &mut editor,
+            &font,
+            vec![button(Pos2::new(140.0, 80.0), false)],
+        );
+        let item = &editor.document.items[0];
+        // Image pixels: (screen - (20, 50)) * 2 + (100, 200).
+        let expected = [
+            (180.0, 260.0),
+            (220.0, 280.0),
+            (260.0, 240.0),
+            (300.0, 320.0),
+            (340.0, 260.0),
+        ];
+        assert_eq!(item.points, expected.map(Pos2::from));
+
+        editor.tool = Tool::Step;
+        for x in [200.0, 300.0] {
+            let position = Pos2::new(x, 150.0);
+            frame(
+                &ctx,
+                &mut editor,
+                &font,
+                vec![egui::Event::PointerMoved(position), button(position, true)],
+            );
+            frame(&ctx, &mut editor, &font, vec![button(position, false)]);
+        }
+        let steps = &editor.document.items[1..];
+        assert_eq!(
+            steps
+                .iter()
+                .map(|item| item.text.as_str())
+                .collect::<Vec<_>>(),
+            ["1", "2"]
+        );
+        assert_eq!(
+            steps[0].start + Vec2::splat(steps[0].step_size() * 0.5),
+            Pos2::new(460.0, 400.0)
+        );
+        editor.undo();
+        assert_eq!(editor.document.items.len(), 2);
+    }
+
+    #[test]
     fn clicking_an_arrow_over_a_mosaic_selects_the_arrow_and_inside_selects_the_mosaic() {
         let font = annotation_render::load_font();
         let ctx = egui::Context::default();
@@ -675,6 +779,7 @@ mod tests {
             font_size: 32.0,
             filled: false,
             strength: 12.0,
+            ..Style::default()
         };
         let mut editor = Editor::new(1200, 800, style);
         let mut arrow = Annotation::new(Tool::Arrow, Pos2::new(180.0, 260.0), style);
@@ -713,6 +818,7 @@ mod tests {
                 font_size: 32.0,
                 filled: false,
                 strength: 12.0,
+                ..Style::default()
             },
         );
         let mut item = Annotation::new(Tool::Line, Pos2::new(180.0, 260.0), editor.style);
@@ -755,6 +861,7 @@ mod tests {
                 font_size: 32.0,
                 filled: false,
                 strength: 12.0,
+                ..Style::default()
             },
         );
         let mut item = Annotation::new(Tool::Rectangle, Pos2::new(180.0, 260.0), editor.style);
@@ -815,6 +922,7 @@ mod tests {
                 font_size: 32.0,
                 filled: false,
                 strength: 12.0,
+                ..Style::default()
             },
         );
         let mut item = Annotation::new(Tool::Text, Pos2::new(180.0, 260.0), editor.style);
@@ -872,6 +980,7 @@ mod tests {
                 font_size: 32.0,
                 filled: false,
                 strength: 12.0,
+                ..Style::default()
             },
         );
         let mut item = Annotation::new(Tool::Ellipse, Pos2::new(180.0, 260.0), editor.style);
@@ -932,6 +1041,7 @@ mod tests {
                 font_size: 32.0,
                 filled: false,
                 strength: 12.0,
+                ..Style::default()
             },
         );
         let mut item = Annotation::new(Tool::Arrow, Pos2::new(180.0, 260.0), editor.style);

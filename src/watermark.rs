@@ -33,6 +33,7 @@ fn tile(watermark: &Watermark, font: &FontArc) -> Result<Option<Pixmap>, String>
             font_size: watermark.font_size,
             filled: false,
             strength: 0.0,
+            ..Style::default()
         },
     );
     item.text = watermark.text.clone();
@@ -80,16 +81,31 @@ pub fn layer(
     height: u32,
     scale: f32,
 ) -> Result<Option<Pixmap>, String> {
+    layer_part(watermark, font, [width, height], scale, height as f32, 0.0)
+}
+
+/// The rows of [`layer`] from `top` on, for a preview that shows only part of a tall
+/// image. `full_height` is the height of the whole layer, in target pixels like `top`.
+pub fn layer_part(
+    watermark: &Watermark,
+    font: &FontArc,
+    [width, height]: [u32; 2],
+    scale: f32,
+    full_height: f32,
+    top: f32,
+) -> Result<Option<Pixmap>, String> {
     let watermark = watermark.sanitized();
     let Some(tile) = tile(&watermark, font)? else {
         return Ok(None);
     };
     let mut pixmap = Pixmap::new(width, height).ok_or("無法配置浮水印繪圖記憶體")?;
-    let transform = Transform::from_scale(scale, scale).post_concat(Transform::from_rotate_at(
-        watermark.angle,
-        width as f32 / 2.0,
-        height as f32 / 2.0,
-    ));
+    let transform = Transform::from_scale(scale, scale)
+        .post_concat(Transform::from_rotate_at(
+            watermark.angle,
+            width as f32 / 2.0,
+            full_height / 2.0,
+        ))
+        .post_translate(0.0, -top);
     let paint = Paint {
         shader: Pattern::new(
             tile.as_ref(),
@@ -127,6 +143,22 @@ pub fn stamp<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn part_of_a_tall_layer_matches_the_whole() {
+        let font = annotation_render::load_font();
+        let whole = layer(&enabled(), &font, 200, 900, 1.0).unwrap().unwrap();
+        let part = layer_part(&enabled(), &font, [200, 300], 1.0, 900.0, 450.0);
+        let part = part.unwrap().unwrap();
+        let rows = 200 * 4 * 450..200 * 4 * 750;
+        let difference = part
+            .data()
+            .iter()
+            .zip(&whole.data()[rows])
+            .map(|(a, b)| a.abs_diff(*b));
+        assert!(part.data().iter().any(|value| *value > 0));
+        assert!(difference.max().unwrap() <= 8);
+    }
 
     fn enabled() -> Watermark {
         Watermark {

@@ -21,10 +21,12 @@ use crate::platform::{register_class, wide};
 const ICON_EVENT: u32 = WM_APP + 7;
 const OPEN: usize = 1;
 const EXIT: usize = 2;
+const RECENT: usize = 3;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum TrayEvent {
     Open,
+    Recent,
     Exit,
     Error(String),
 }
@@ -120,8 +122,10 @@ fn menu(hwnd: HWND) {
             return;
         }
         let open = wide("開啟主視窗");
+        let recent = wide("最近截圖…");
         let exit = wide("退出程式");
         AppendMenuW(handle, MF_STRING, OPEN, open.as_ptr());
+        AppendMenuW(handle, MF_STRING, RECENT, recent.as_ptr());
         AppendMenuW(handle, MF_SEPARATOR, 0, null_mut());
         AppendMenuW(handle, MF_STRING, EXIT, exit.as_ptr());
         SetMenuDefaultItem(handle, OPEN as u32, 0);
@@ -187,6 +191,7 @@ unsafe extern "system" fn window_proc(
             },
             WM_COMMAND => match wparam & 0xffff {
                 OPEN => (*state).emit(TrayEvent::Open),
+                RECENT => (*state).emit(TrayEvent::Recent),
                 EXIT => (*state).emit(TrayEvent::Exit),
                 _ => {}
             },

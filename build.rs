@@ -1,4 +1,4 @@
-use std::{env, path::PathBuf, process::Command};
+use std::{env, fs, path::PathBuf, process::Command};
 
 fn main() {
     println!("cargo:rerun-if-changed=assets/app.rc");
@@ -11,16 +11,37 @@ fn main() {
 
     let out_dir = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo sets OUT_DIR"));
     let msvc = env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc");
-    let output = out_dir.join(if msvc { "app.res" } else { "app.o" });
+    let output = if msvc { "app.res" } else { "app.o" };
+    // windres cannot open a path with characters outside ASCII in every environment, so it
+    // runs inside OUT_DIR and only sees relative names.
+    for file in ["app.rc", "rust-screen.ico"] {
+        fs::copy(PathBuf::from("assets").join(file), out_dir.join(file))
+            .expect("the resource files can be copied to OUT_DIR");
+    }
+    let version = |part: &str| {
+        env::var(format!("CARGO_PKG_VERSION{part}")).expect("Cargo sets the package version")
+    };
+    // VS_FF_PRERELEASE marks versions such as 0.11.0-beta.
+    let flags = if version("_PRE").is_empty() { 0 } else { 2 };
+    let defines = [
+        format!("VERSION_MAJOR={}", version("_MAJOR")),
+        format!("VERSION_MINOR={}", version("_MINOR")),
+        format!("VERSION_PATCH={}", version("_PATCH")),
+        format!("VERSION_TEXT={}", version("")),
+        format!("VERSION_FLAGS={flags}"),
+    ];
     let compiler = |program: std::ffi::OsString| {
         let mut command = Command::new(program);
-        if msvc {
-            command.arg("/nologo").arg("/fo").arg(&output).arg("app.rc");
-        } else {
-            command.args(["--input", "app.rc", "--output-format=coff", "--output"]);
-            command.arg(&output);
+        for define in &defines {
+            command.args([if msvc { "/d" } else { "--define" }, define]);
         }
-        command.current_dir("assets");
+        if msvc {
+            command.args(["/nologo", "/fo", output, "app.rc"]);
+        } else {
+            command.args(["--input", "app.rc", "--output-format=coff"]);
+            command.args(["--output", output]);
+        }
+        command.current_dir(&out_dir);
         command
     };
     let configured = env::var_os(if msvc { "RC" } else { "WINDRES" });
@@ -51,9 +72,12 @@ fn main() {
         }
     }
     let status = status.expect(
-        "Windows icon compilation requires windres (GNU, e.g. MSYS2 MinGW-w64) or rc.exe \
+        "Windows resource compilation requires windres (GNU, e.g. MSYS2 MinGW-w64) or rc.exe \
          (Windows SDK) on PATH, or the WINDRES / RC environment variable",
     );
-    assert!(status.success(), "Windows icon resource compilation failed");
-    println!("cargo:rustc-link-arg-bins={}", output.display());
+    assert!(status.success(), "Windows resource compilation failed");
+    println!(
+        "cargo:rustc-link-arg-bins={}",
+        out_dir.join(output).display()
+    );
 }

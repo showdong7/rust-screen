@@ -1,0 +1,22 @@
+name: Set up Rust
+description: Install the same GNU toolchain that builds the released executables.
+runs:
+  using: composite
+  steps:
+    # The runner's own MinGW links the UCRT; the released executables use MSYS2's mingw64
+    # (msvcrt), as described in README.md.
+    - name: Install MinGW-w64
+      shell: pwsh
+      run: |
+        C:\msys64\usr\bin\bash.exe -lc 'pacman -Sy --noconfirm --needed mingw-w64-x86_64-gcc mingw-w64-x86_64-binutils'
+        if ($LASTEXITCODE -ne 0) { throw "pacman failed with exit code $LASTEXITCODE" }
+        'C:\msys64\mingw64\bin' >> $env:GITHUB_PATH
+    # Pinned so that a new Rust release cannot break the build. Update it after moving to a
+    # newer version locally.
+    - name: Install Rust
+      shell: pwsh
+      run: |
+        $toolchain = '1.98.1-x86_64-pc-windows-gnu'
+        rustup toolchain install $toolchain --profile minimal --component clippy,rustfmt
+        if ($LASTEXITCODE -ne 0) { throw "rustup failed with exit code $LASTEXITCODE" }
+        "RUSTUP_TOOLCHAIN=$toolchain" >> $env:GITHUB_ENV

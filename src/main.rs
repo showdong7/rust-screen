@@ -5,10 +5,13 @@ mod annotation_render;
 mod annotation_resize;
 mod annotation_ui;
 mod app;
+mod autostart;
 mod canvas;
 mod fonts;
 mod hotkey;
+mod ocr;
 mod pin;
+mod recent;
 mod single_instance;
 mod theme;
 mod tray;
@@ -16,7 +19,7 @@ mod watermark;
 
 // The capture core lives in the library so `rust-screen-mcp` can share it. Importing
 // the modules here keeps the GUI's existing `crate::platform::…` paths working.
-use rust_screen::{config, enumerate, export, geometry, platform, selector};
+use rust_screen::{config, enumerate, export, geometry, platform, scroll, selector};
 
 fn main() -> eframe::Result {
     let instance = match single_instance::SingleInstance::acquire() {
@@ -28,12 +31,13 @@ fn main() -> eframe::Result {
         }
     };
     platform::enable_dpi_awareness();
+    let start_in_tray = std::env::args_os().any(|argument| argument == autostart::TRAY_ARGUMENT);
     let run = |renderer| {
         let activation = instance.activation.clone();
         eframe::run_native(
             "Rust Screen · 螢幕截圖",
-            native_options(renderer),
-            Box::new(move |cc| Ok(Box::new(app::ScreenApp::new(cc, activation)))),
+            native_options(renderer, start_in_tray),
+            Box::new(move |cc| Ok(Box::new(app::ScreenApp::new(cc, activation, start_in_tray)))),
         )
     };
     // OpenGL (glow) is the primary renderer. Machines without OpenGL 2.0 (server
@@ -59,7 +63,7 @@ fn main() -> eframe::Result {
     result
 }
 
-fn native_options(renderer: eframe::Renderer) -> eframe::NativeOptions {
+fn native_options(renderer: eframe::Renderer, start_in_tray: bool) -> eframe::NativeOptions {
     eframe::NativeOptions {
         viewport: eframe::egui::ViewportBuilder::default()
             .with_inner_size([1100.0, 780.0])
@@ -68,7 +72,9 @@ fn native_options(renderer: eframe::Renderer) -> eframe::NativeOptions {
                 eframe::icon_data::from_png_bytes(include_bytes!("../assets/rust-screen.png"))
                     .expect("the bundled application icon must be a valid PNG"),
             )
-            .with_resizable(true),
+            .with_resizable(true)
+            // Even a hidden window would take the keyboard focus.
+            .with_active(!start_in_tray),
         centered: true,
         renderer,
         ..Default::default()
