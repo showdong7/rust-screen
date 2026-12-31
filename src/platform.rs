@@ -19,9 +19,10 @@ use windows_sys::Win32::{
         HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetThreadDpiAwarenessContext},
         WindowsAndMessaging::{
             GetForegroundWindow, GetSystemMetrics, GetWindowRect, HCURSOR, IsIconic,
-            RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN, SM_XVIRTUALSCREEN,
-            SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA, SW_SHOWNOACTIVATE,
-            SetForegroundWindow, ShowWindow, ShowWindowAsync, WNDCLASSW, WNDPROC,
+            IsWindowVisible, RegisterClassW, SM_CXVIRTUALSCREEN, SM_CYVIRTUALSCREEN,
+            SM_XVIRTUALSCREEN, SM_YVIRTUALSCREEN, SW_HIDE, SW_RESTORE, SW_SHOW, SW_SHOWNA,
+            SW_SHOWNOACTIVATE, SetForegroundWindow, ShowWindow, ShowWindowAsync, WNDCLASSW,
+            WNDPROC,
         },
     },
 };
@@ -106,6 +107,13 @@ pub fn restore_window(token: usize, focus: bool) {
             SetForegroundWindow(hwnd);
         }
     }
+}
+
+/// Whether the window is on the taskbar but minimised. False while it is hidden.
+pub fn is_minimized(token: usize) -> bool {
+    let hwnd = token as HWND;
+    // SAFETY: Win32 validates this borrowed HWND.
+    unsafe { IsIconic(hwnd) != 0 && IsWindowVisible(hwnd) != 0 }
 }
 
 pub fn wake_minimized_window(token: usize) {

@@ -57,6 +57,8 @@ pub struct Settings {
     pub ocr_language: String,
     /// Size and format of saved and copied images.
     pub export: ExportOptions,
+    /// Look for a newer version on the website once a day.
+    pub check_updates: bool,
 }
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -258,6 +260,7 @@ impl Default for Settings {
             watermark: Watermark::default(),
             ocr_language: String::new(),
             export: ExportOptions::default(),
+            check_updates: true,
         }
     }
 }
@@ -392,6 +395,7 @@ mod tests {
         assert_eq!(settings.export, ExportOptions::default());
         assert_eq!(settings.export.size, OutputSize::Original);
         assert_eq!(settings.export.format, ImageFormat::Png);
+        assert!(settings.check_updates);
     }
 
     #[test]

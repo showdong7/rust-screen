@@ -1875,6 +1875,7 @@ dependencies = [
  "eframe",
  "image",
  "raw-window-handle",
+ "semver",
  "serde",
  "serde_json",
  "tiny-skia",

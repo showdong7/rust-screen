@@ -15,6 +15,7 @@ mod recent;
 mod single_instance;
 mod theme;
 mod tray;
+mod update;
 mod watermark;
 
 // The capture core lives in the library so `rust-screen-mcp` can share it. Importing

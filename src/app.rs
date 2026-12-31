@@ -26,7 +26,8 @@ use crate::{
     selector::{self, SelectOptions, Selected},
     single_instance::Activation,
     theme::{self, Palette},
-    tray::{TrayEvent, TrayService},
+    tray::{self, TrayEvent, TrayService},
+    update::{self, Check, UpdateService},
     watermark,
 };
 
@@ -88,6 +89,8 @@ pub struct ScreenApp {
     capture_note: Option<String>,
     logo: egui::TextureHandle,
     show_about: bool,
+    updates: UpdateService,
+    show_update: bool,
     recent: Option<Recent>,
     /// Text found in the open image, while its dialog is open.
     recognized: Option<ocr::Recognized>,
@@ -106,6 +109,12 @@ const LOGO_TEXTURE_PX: u32 = 64;
 /// The Cargo version as the About dialog and the website write it: "V0.11.0 beta".
 fn display_version(version: &str) -> String {
     format!("V{}", version.replacen('-', " ", 1))
+}
+
+fn new_version_label(version: &str, colors: Palette) -> RichText {
+    RichText::new(format!("有新版本 {}", display_version(version)))
+        .strong()
+        .color(colors.accent)
 }
 
 fn load_logo(ctx: &egui::Context) -> egui::TextureHandle {
@@ -180,6 +189,23 @@ impl ScreenApp {
             autostart::keep_hidden(window, hidden_in_tray.clone());
         }
         activation.bind(cc.egui_ctx.clone(), window, hidden_in_tray.clone());
+        let updates = {
+            let tray = tray.as_ref().map(TrayService::window);
+            let hidden = hidden_in_tray.clone();
+            UpdateService::new(
+                cc.egui_ctx.clone(),
+                settings.check_updates,
+                move |release| {
+                    // A capture hides the window without setting `hidden`: a notification
+                    // must not end up in the image. An open window shows a button instead.
+                    let away = hidden.load(Ordering::Acquire) || platform::is_minimized(window);
+                    let title = format!("有新版本 {}", display_version(&release.version));
+                    tray.is_some_and(|tray| {
+                        away && tray::notify(tray, &title, "建議更新 Rust Screen，點一下查看內容。")
+                    })
+                },
+            )
+        };
         Self {
             window,
             activation,
@@ -205,6 +231,8 @@ impl ScreenApp {
             capture_note: None,
             logo: load_logo(&cc.egui_ctx),
             show_about: false,
+            updates,
+            show_update: false,
             recent: None,
             recognized: None,
             autostart: autostart::state(),
@@ -281,7 +309,7 @@ impl ScreenApp {
         if !self.show_about {
             return;
         }
-        let mut close = false;
+        let (mut close, mut show_update) = (false, false);
         let response = egui::Modal::new(egui::Id::new("about")).show(ctx, |ui| {
             let colors = Palette::for_ui(ui);
             ui.set_width(340.0);
@@ -310,13 +338,162 @@ impl ScreenApp {
                     ui.hyperlink_to(GITHUB_URL, GITHUB_URL);
                     ui.end_row();
                 });
+            ui.add_space(8.0);
+            ui.separator();
+            ui.add_space(4.0);
+            show_update = self.update_status(ui);
             ui.add_space(12.0);
             ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
                 close = ui.button("關閉").clicked();
             });
         });
-        if close || response.should_close() {
+        if close || show_update || response.should_close() {
             self.show_about = false;
+        }
+        if show_update {
+            self.open_update();
+        }
+    }
+
+    /// The update controls of the About dialog. Returns whether to show the newer version.
+    fn update_status(&mut self, ui: &mut egui::Ui) -> bool {
+        let colors = Palette::for_ui(ui);
+        let mut show = false;
+        ui.horizontal(|ui| {
+            let check = self.updates.check();
+            if check == Check::Running {
+                ui.spinner();
+                ui.label("正在檢查更新…");
+                return;
+            }
+            if ui.button("檢查更新").clicked() {
+                self.updates.check_now();
+            }
+            if let Check::Failed(error) = check {
+                ui.add(egui::Label::new(RichText::new(error).color(colors.error)).wrap());
+            } else if let Some(release) = self.updates.newer() {
+                show = ui
+                    .button(new_version_label(&release.version, colors))
+                    .clicked();
+            } else if check == Check::Finished {
+                ui.label("已是最新版本");
+            }
+        });
+        if ui
+            .checkbox(&mut self.settings.check_updates, "自動檢查更新")
+            .changed()
+        {
+            self.settings_changed = Some(Instant::now());
+            self.updates.set_enabled(self.settings.check_updates);
+        }
+        ui.label(
+            RichText::new("每天連線到官網一次，只讀取版本資訊，不會傳送截圖或個人資料。")
+                .small()
+                .color(colors.muted),
+        );
+        show
+    }
+
+    fn open_update(&mut self) {
+        if let Some(release) = self.updates.newer() {
+            self.updates.seen(&release.version);
+            self.show_update = true;
+        }
+    }
+
+    fn update_dialog(&mut self, ctx: &egui::Context) {
+        if !self.show_update {
+            return;
+        }
+        let Some(release) = self.updates.newer() else {
+            self.show_update = false;
+            return;
+        };
+        let (mut download, mut locate, mut skip, mut close) = (false, false, false, false);
+        let response = egui::Modal::new(egui::Id::new("update")).show(ctx, |ui| {
+            let colors = Palette::for_ui(ui);
+            ui.set_width(460.0);
+            ui.heading("有新版本，建議更新");
+            ui.add_space(6.0);
+            egui::Grid::new("update_versions")
+                .num_columns(2)
+                .spacing([14.0, 8.0])
+                .show(ui, |ui| {
+                    ui.label(RichText::new("目前版本").strong());
+                    ui.label(display_version(env!("CARGO_PKG_VERSION")));
+                    ui.end_row();
+                    ui.label(RichText::new("最新版本").strong());
+                    ui.horizontal(|ui| {
+                        ui.label(
+                            RichText::new(display_version(&release.version))
+                                .strong()
+                                .color(colors.accent),
+                        );
+                        ui.label(RichText::new(&release.date).color(colors.muted));
+                    });
+                    ui.end_row();
+                });
+            if !release.notes.is_empty() {
+                ui.add_space(8.0);
+                ui.label(RichText::new("更新內容").strong());
+                let height = (ctx.content_rect().height() - 420.0).clamp(80.0, 260.0);
+                egui::ScrollArea::vertical()
+                    .max_height(height)
+                    .show(ui, |ui| {
+                        ui.set_width(ui.available_width());
+                        for note in &release.notes {
+                            ui.horizontal_top(|ui| {
+                                ui.label("•");
+                                ui.add(egui::Label::new(note).wrap());
+                            });
+                        }
+                    });
+            }
+            ui.add_space(8.0);
+            ui.label(RichText::new("更新方式").strong());
+            ui.label("1. 按「前往下載」，在官網下載 rust-screen.zip 並解壓縮。");
+            ui.label("2. 按「退出程式」結束 Rust Screen，再用新的 rust-screen.exe 取代舊檔。");
+            ui.label("3. 重新開啟程式。設定與截圖都會保留。");
+            ui.label(
+                RichText::new("有使用 MCP 伺服器時，請一併更新 rust-screen-mcp.exe。")
+                    .small()
+                    .color(colors.muted),
+            );
+            ui.add_space(12.0);
+            ui.horizontal(|ui| {
+                skip = ui
+                    .button("略過此版本")
+                    .on_hover_text("不再提醒這個版本；之後的版本仍會通知。")
+                    .clicked();
+                ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
+                    download = ui
+                        .button(RichText::new("前往下載").color(colors.accent))
+                        .on_hover_text(update::DOWNLOAD_URL)
+                        .clicked();
+                    locate = ui
+                        .button("開啟程式資料夾")
+                        .on_hover_text("在檔案總管中顯示目前的 rust-screen.exe")
+                        .clicked();
+                    close = ui.button("稍後").clicked();
+                });
+            });
+        });
+        if download {
+            ctx.open_url(egui::OpenUrl::new_tab(update::DOWNLOAD_URL));
+        }
+        if locate {
+            let result = std::env::current_exe()
+                .map_err(|error| format!("無法取得程式位置：{error}"))
+                .and_then(|exe| recent::locate(&exe));
+            if let Err(error) = result {
+                self.message(error, true);
+            }
+        }
+        if skip {
+            self.updates.skip(&release.version);
+        }
+        if skip || close || response.should_close() {
+            self.show_update = false;
         }
     }
 
@@ -1734,6 +1911,10 @@ impl eframe::App for ScreenApp {
                         self.open_recent(ctx);
                     }
                 }
+                TrayEvent::Update => {
+                    platform::restore_window(self.window, true);
+                    self.open_update();
+                }
                 TrayEvent::Exit => self.request_exit(ctx),
                 TrayEvent::Error(error) => {
                     self.tray = None;
@@ -1793,7 +1974,16 @@ impl eframe::App for ScreenApp {
                         self.hide_to_tray();
                     }
                     if ui.button("關於").clicked() {
+                        self.updates.clear_check();
                         self.show_about = true;
+                    }
+                    if let Some(release) = self.updates.offered()
+                        && ui
+                            .button(new_version_label(&release.version, colors))
+                            .on_hover_text("查看更新內容與更新方式")
+                            .clicked()
+                    {
+                        self.open_update();
                     }
                     let pins = pin::count();
                     if pins > 0
@@ -1804,19 +1994,16 @@ impl eframe::App for ScreenApp {
                     {
                         pin::close_all();
                     }
-                    ui.label(
-                        RichText::new(if self.active_shortcut.is_some() {
-                            "全域快捷鍵已啟用"
+                    // Makes way for the buttons in a narrow window: section 02 of the
+                    // sidebar shows the same.
+                    if ui.available_width() >= 100.0 {
+                        let (text, color) = if self.active_shortcut.is_some() {
+                            ("全域快捷鍵已啟用", colors.accent)
                         } else {
-                            "全域快捷鍵未啟用"
-                        })
-                        .small()
-                        .color(if self.active_shortcut.is_some() {
-                            colors.accent
-                        } else {
-                            colors.error
-                        }),
-                    );
+                            ("全域快捷鍵未啟用", colors.error)
+                        };
+                        ui.label(RichText::new(text).small().color(color));
+                    }
                 });
             });
             ui.add_space(10.0);
@@ -1867,6 +2054,7 @@ impl eframe::App for ScreenApp {
         self.recognized_dialog(ctx);
         self.unsaved_dialog(ctx);
         self.about_dialog(ctx);
+        self.update_dialog(ctx);
     }
 
     fn on_exit(&mut self, _gl: Option<&eframe::glow::Context>) {

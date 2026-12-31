@@ -22,11 +22,14 @@ const ICON_EVENT: u32 = WM_APP + 7;
 const OPEN: usize = 1;
 const EXIT: usize = 2;
 const RECENT: usize = 3;
+const ICON_ID: u32 = 1;
 
 #[derive(Debug, PartialEq, Eq)]
 pub enum TrayEvent {
     Open,
     Recent,
+    /// The notification about a newer version was clicked.
+    Update,
     Exit,
     Error(String),
 }
@@ -64,6 +67,41 @@ impl TrayService {
                 })
             }
         }
+    }
+
+    /// For `notify`, which works from any thread.
+    pub fn window(&self) -> usize {
+        self.window
+    }
+}
+
+/// Shows a Windows notification on the icon of the service with this window. Clicking it
+/// sends `TrayEvent::Update`. Returns false if the service has ended.
+pub fn notify(window: usize, title: &str, text: &str) -> bool {
+    // SAFETY: the structure is plain data. Windows identifies the icon by window and ID,
+    // and only reports failure when the icon no longer exists.
+    unsafe {
+        let mut data: NOTIFYICONDATAW = zeroed();
+        data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
+        data.hWnd = window as HWND;
+        data.uID = ICON_ID;
+        data.uFlags = NIF_INFO;
+        data.dwInfoFlags = NIIF_INFO | NIIF_RESPECT_QUIET_TIME;
+        copy_text(&mut data.szInfoTitle, title);
+        copy_text(&mut data.szInfo, text);
+        Shell_NotifyIconW(NIM_MODIFY, &raw const data) != 0
+    }
+}
+
+/// Fills a fixed-size field, shortening the text if needed. `target` starts zeroed.
+fn copy_text(target: &mut [u16], text: &str) {
+    let mut used = 0;
+    for ch in text.chars() {
+        // The last element stays zero.
+        if used + ch.len_utf16() >= target.len() {
+            break;
+        }
+        used += ch.encode_utf16(&mut target[used..]).len();
     }
 }
 
@@ -187,6 +225,7 @@ unsafe extern "system" fn window_proc(
                 NIN_SELECT | WM_LBUTTONDBLCLK | WM_LBUTTONUP | 0x401 => {
                     (*state).emit(TrayEvent::Open)
                 }
+                NIN_BALLOONUSERCLICK => (*state).emit(TrayEvent::Update),
                 _ => {}
             },
             WM_COMMAND => match wparam & 0xffff {
@@ -270,7 +309,7 @@ fn run(
         }
         let mut data: NOTIFYICONDATAW = zeroed();
         data.cbSize = size_of::<NOTIFYICONDATAW>() as u32;
-        data.uID = 1;
+        data.uID = ICON_ID;
         data.uFlags = NIF_MESSAGE | NIF_ICON | NIF_TIP | NIF_SHOWTIP;
         data.uCallbackMessage = ICON_EVENT;
         data.hIcon = icon;
@@ -330,6 +369,16 @@ fn run(
 mod tests {
     use super::*;
     use std::time::Duration;
+
+    #[test]
+    fn notification_text_is_shortened_without_splitting_a_character() {
+        let mut field = [0_u16; 6];
+        copy_text(&mut field, "更新");
+        assert_eq!(String::from_utf16_lossy(&field), "更新\0\0\0\0");
+        let mut field = [0_u16; 6];
+        copy_text(&mut field, "abcd🦀");
+        assert_eq!(String::from_utf16_lossy(&field), "abcd\0\0");
+    }
 
     #[test]
     #[ignore = "requires a running Windows notification area"]
